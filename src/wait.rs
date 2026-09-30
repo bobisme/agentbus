@@ -651,6 +651,52 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// Registrations written before hooks knew about hosts carry the
+    /// daemon's own pid. Read back, they are hosted sessions, and `--pid` of
+    /// the daemon is refused rather than matching every one of them.
+    #[test]
+    fn a_legacy_registration_under_the_app_server_reads_as_hosted() {
+        let loc = fixture("legacy-host");
+        let root = loc.snapshot.parent().unwrap().to_path_buf();
+        let codex = root.join("codex");
+        std::os::unix::fs::symlink("/bin/sh", &codex).unwrap();
+        // `; true` keeps the shell from exec'ing into sleep, which would
+        // replace the command line.
+        let child = std::process::Command::new(&codex)
+            .args(["-c", "sleep 60; true", "app-server"])
+            .spawn()
+            .unwrap();
+        let daemon = Sleeper(child);
+        let host = daemon.pid();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read(format!("/proc/{host}/cmdline"))
+            .is_ok_and(|c| c.starts_with(codex.as_os_str().as_encoded_bytes()))
+        {
+            assert!(Instant::now() < deadline, "fake daemon never exec'd");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let line = |session: &str| {
+            json!({"session_id": session, "pid": host, "starttime": stat_starttime(host)})
+                .to_string()
+        };
+        std::fs::write(&loc.register, [line("s1"), line("s2")].join("\n")).unwrap();
+        write_snapshot(&loc, r#"[{"session":"s1"},{"session":"s2"}]"#);
+
+        let sessions = query::by_id(&loc);
+        for id in ["s1", "s2"] {
+            assert_eq!(sessions[id].presence(), query::Presence::Hosted);
+            assert_eq!((sessions[id].pid, sessions[id].host_pid), (0, host));
+        }
+        let filter = Filter {
+            pid: Some(host),
+            ..Filter::default()
+        };
+        assert!(matches!(
+            query::resolve_one(&loc, &filter),
+            Some(Resolved::Unbindable(_))
+        ));
+    }
+
     fn outcome(status: &'static str) -> Outcome {
         Outcome {
             status,

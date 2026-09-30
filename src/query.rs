@@ -212,18 +212,31 @@ pub fn all(loc: &Locations) -> Option<Vec<Session>> {
                     .to_string();
                 let reg = regs.get(&id);
                 let live = reg.map(register::exactly_live).unwrap_or(false);
-                let hosted = reg.filter(|p| register::host_live(p));
+                // Registered before hooks knew about hosts, when a session
+                // under codex's app-server took the daemon's pid as its own.
+                // It is a host all the same; with no tick it binds to no
+                // client, but it no longer answers for every codex session.
+                let legacy_host = live && reg.is_some_and(|p| is_codex_host(p.pid));
+                let (pid, starttime) = match reg {
+                    // A registration whose process is gone says nothing useful
+                    // about a pid, and reporting one that has been recycled
+                    // into an unrelated program is worse than reporting none.
+                    Some(p) if live && !legacy_host => (p.pid, p.starttime),
+                    _ => (0, 0),
+                };
+                let (host_pid, registered_tick) = match reg {
+                    Some(p) if legacy_host => (p.pid, 0),
+                    Some(p) if register::host_live(p) => (p.host_pid, p.registered_tick),
+                    _ => (0, 0),
+                };
                 Session {
                     id,
                     state: s.clone(),
-                    // A registration whose process is gone says nothing useful
-                    // about a pid, and reporting one that has been recycled into
-                    // an unrelated program is worse than reporting none.
-                    pid: reg.filter(|_| live).map(|p| p.pid).unwrap_or(0),
-                    starttime: reg.filter(|_| live).map(|p| p.starttime).unwrap_or(0),
+                    pid,
+                    starttime,
                     transcript: reg.map(|p| p.transcript.clone()).unwrap_or_default(),
-                    host_pid: hosted.map(|p| p.host_pid).unwrap_or(0),
-                    registered_tick: hosted.map(|p| p.registered_tick).unwrap_or(0),
+                    host_pid,
+                    registered_tick,
                 }
             })
             .collect(),
@@ -312,6 +325,14 @@ fn is_codex_client(args: &[&str]) -> bool {
             .is_some_and(|a| Path::new(a).file_name().is_some_and(|n| n == "codex"))
     };
     (named(0) || named(1)) && !args.contains(&"app-server")
+}
+
+/// Is `pid` codex's shared app-server?
+fn is_codex_host(pid: u64) -> bool {
+    cmdline_args(pid).is_some_and(|c| {
+        let args: Vec<&str> = c.split('\0').collect();
+        args.iter().any(|a| a.contains("codex")) && args.contains(&"app-server")
+    })
 }
 
 fn cmdline_args(pid: u64) -> Option<String> {
