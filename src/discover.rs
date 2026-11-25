@@ -12,6 +12,7 @@ pub enum Source {
     Claude,
     Codex,
     Agy,
+    Pi,
 }
 
 pub struct Found {
@@ -39,6 +40,7 @@ pub fn active(within: Duration) -> Vec<Found> {
     claude(within, &mut out);
     codex(within, &mut out);
     agy(within, &mut out);
+    pi(within, &mut out);
     out
 }
 
@@ -58,6 +60,42 @@ fn agy(within: Duration, out: &mut Vec<Found>) {
                 source: Source::Agy,
                 parent_session: None,
             });
+        }
+    }
+}
+
+/// pi: ~/.pi/agent/sessions/--<cwd slug>--/<timestamp>_<session>.jsonl
+///
+/// Relocated the way pi itself resolves it: `PI_CODING_AGENT_SESSION_DIR`, then
+/// `PI_CODING_AGENT_DIR`'s `sessions/`. A `sessionDir` in pi's settings.json is
+/// not followed; that file is pi's to parse.
+///
+/// Both layouts are read. pi files sessions by working directory only under its
+/// default root; given a directory explicitly, it writes them flat into it.
+/// Reading only the per-project level found no session at all for anyone who
+/// had relocated it, and said nothing about it.
+fn pi(within: Duration, out: &mut Vec<Found>) {
+    let root = match (
+        std::env::var_os("PI_CODING_AGENT_SESSION_DIR"),
+        std::env::var_os("PI_CODING_AGENT_DIR"),
+    ) {
+        (Some(d), _) if !d.is_empty() => PathBuf::from(d),
+        (_, Some(d)) if !d.is_empty() => PathBuf::from(d).join("sessions"),
+        _ => home().join(".pi/agent/sessions"),
+    };
+    for dir in std::iter::once(root.clone()).chain(read_dirs(&root)) {
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.extension().map(|x| x == "jsonl").unwrap_or(false) && recent(&p, within) {
+                out.push(Found {
+                    path: p,
+                    source: Source::Pi,
+                    parent_session: None,
+                });
+            }
         }
     }
 }

@@ -61,6 +61,19 @@ sync-agy:
         echo "synced into {{ agy_hooks }}"; \
      fi
 
+pi_extension := env("HOME") / ".pi/agent/extensions/agentbus.ts"
+
+# pi loads extensions from its own directory, so the copy here is the source
+# and this recipe keeps the two from drifting. The binary path is substituted
+# so the extension does not depend on pi's PATH. pi picks it up on the next
+# start, or on `/reload` in a running session.
+
+# Install the pi reporter, for every project at once.
+sync-pi:
+    @mkdir -p "$(dirname "{{ pi_extension }}")"
+    sed "s|__AGENTBUS__|{{ prefix }}/bin/agentbus|g" integrations/pi.ts > "{{ pi_extension }}"
+    @echo "synced into {{ pi_extension }}"
+
 # Run in the foreground.
 watch *ARGS:
     cargo run --release -- watch {{ ARGS }}
