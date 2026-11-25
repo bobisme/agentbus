@@ -3,7 +3,7 @@
 Watch what the coding agents on your machine are doing, and publish it somewhere
 anything can subscribe to.
 
-It observes Claude Code, Codex, OpenCode and agy (Antigravity CLI, Gemini),
+It observes Claude Code, Codex, OpenCode, agy (Antigravity CLI, Gemini) and pi,
 normalises them into one event vocabulary, and writes two things:
 
 - **an event log** — bounded JSONL generations, tailable and recently replayable
@@ -49,6 +49,7 @@ monitoring hook must never be able to wedge an agent.
 | Claude Code, Codex | PermissionRequest | `hook state blocked permission` |
 | OpenCode | (plugin) | `integrations/opencode.js`, installed by `just sync-opencode` |
 | agy | PreInvocation, Stop | `integrations/agy-hooks.json`, installed by `just sync-agy [dir]` |
+| pi | (extension) | `integrations/pi.ts`, installed by `just sync-pi` |
 
 Claude Code's `~/.claude/settings.json` and Codex's `~/.codex/hooks.json` share
 the same shape:
@@ -63,12 +64,21 @@ the same shape:
 
 Ranked by trust:
 
-1. **Transcripts** — `~/.claude/projects/**`, `~/.codex/sessions/**`, and
-   `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`.
+1. **Transcripts** — `~/.claude/projects/**`, `~/.codex/sessions/**`,
+   `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`,
+   and `~/.pi/agent/sessions/**` (or `$PI_CODING_AGENT_SESSION_DIR`).
    No agent cooperation, no races, and far more detail than hooks: titles,
    prompts, tool calls, tokens, turn boundaries. The primary source.
 2. **Hooks** — for the things transcripts cannot carry: a subagent's completion
    and result, permission prompts, and agy's turn boundary.
+
+pi's session file ends its own turns, except one kind. pi retries a failed
+request and writes every failed attempt to the file, so an `error` there does
+not mean the turn is over. The extension reports pi's `agent_settled`, and the
+observer uses that report only to close a turn whose last record is an `error`.
+It also reports `blocked` while an extension dialog waits for the user. Without
+the extension, pi sessions are still observed, but they have no pid or pane,
+and a turn that fails for good reads as `working` until the next prompt.
 
 Hooks are an *identity bridge*, not a data source. Transcripts say everything
 about a session except where it is: nothing on disk records which pane an agent

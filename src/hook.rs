@@ -291,7 +291,8 @@ fn classify(ancestry: &[(u32, String)]) -> Agent {
     for (pid, c) in ancestry {
         let names_agent = ["claude", "codex", "opencode", "agy"]
             .iter()
-            .any(|n| c.contains(n));
+            .any(|n| c.contains(n))
+            || is_pi(c);
         // Skip our own command line, which names an agent only because this
         // binary is invoked from an agent's hook configuration.
         if !names_agent || c.contains("agentbus") {
@@ -303,6 +304,28 @@ fn classify(ancestry: &[(u32, String)]) -> Agent {
         return Agent::Own(*pid);
     }
     Agent::Unknown
+}
+
+/// Whether a command line is pi's.
+///
+/// By the program's name exactly, not by substring like the others: "pi" is
+/// inside `pipewire`, `api`, `spinner`, and a substring test would stop the walk
+/// at whichever of those it met first. pi retitles itself, so its cmdline is
+/// usually `pi` alone, NUL-padded to the length of the original; launched
+/// another way it is the interpreter, then a script whose name is `pi`.
+fn is_pi(cmdline: &str) -> bool {
+    let named = |arg: &str| Path::new(arg).file_name().is_some_and(|n| n == "pi");
+    let mut args = cmdline.split_whitespace();
+    match (args.next(), args.next()) {
+        (Some(first), _) if named(first) => true,
+        (Some(interp), Some(script)) => {
+            let runtime = Path::new(interp)
+                .file_name()
+                .is_some_and(|n| n == "node" || n == "bun");
+            runtime && named(script)
+        }
+        _ => false,
+    }
 }
 
 fn register_session(p: &Value, register: &Path, inbox: &Path, spool: &Path) {
@@ -402,6 +425,9 @@ fn turn_end(p: &Value, inbox: &Path, spool: &Path) {
     let line = json!({
         "kind": "turn_end",
         "session": session,
+        // Which transcript rule decides the answer. agy's reporter predates
+        // it and sends none, so empty means agy.
+        "source": s(p, "source"),
         "transcript": first(p, TRANSCRIPT_KEYS),
         "cwd": cwd_of(p),
         "model": first(p, &["modelName", "model"]),
@@ -746,6 +772,25 @@ mod tests {
         assert_eq!(
             classify(&ancestry(&["codex --profile my-app-server"])),
             Agent::Own(100)
+        );
+    }
+
+    #[test]
+    fn pi_is_matched_by_name_not_substring() {
+        assert_eq!(
+            classify(&ancestry(&["pi                ", "zellij --server"])),
+            Agent::Own(100)
+        );
+        assert_eq!(
+            classify(&ancestry(&[
+                "/usr/bin/pipewire",
+                "node /home/u/.bun/bin/pi -c"
+            ])),
+            Agent::Own(101)
+        );
+        assert_eq!(
+            classify(&ancestry(&["curl https://api.example", "spinner --pi"])),
+            Agent::Unknown
         );
     }
 

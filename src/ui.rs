@@ -529,6 +529,7 @@ fn source_color(source: &str) -> Color {
         "codex" => Color::LightGreen,
         "agy" => Color::LightMagenta,
         "opencode" => Color::LightBlue,
+        "pi" => Color::LightCyan,
         _ => Color::Gray,
     }
 }

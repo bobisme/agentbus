@@ -30,6 +30,7 @@ mod discover;
 mod event;
 mod event_log;
 mod hook;
+mod pi;
 mod publish_lock;
 mod query;
 mod register;
@@ -279,6 +280,8 @@ struct Stream {
     last_identity: Option<String>,
     /// What Claude's normaliser carries between lines of this transcript.
     turn: claude::Turn,
+    /// The same, for pi's.
+    pi_turn: pi::Turn,
 }
 
 fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
@@ -675,6 +678,8 @@ fn new_stream(f: &discover::Found) -> Stream {
             // directory it sits under, so a filename-derived one would make
             // every conversation the same session.
             Source::Agy => agy::session_of(&f.path),
+            // <timestamp>_<id>; the timestamp half has no `_` in it.
+            Source::Pi => pi::session_of(&f.path),
             // Codex filenames are rollout-<ts>-<uuid>; the uuid is the tail.
             _ => stem
                 .rsplit_once('-')
@@ -687,6 +692,7 @@ fn new_stream(f: &discover::Found) -> Stream {
         description,
         last_identity: None,
         turn: claude::Turn::default(),
+        pi_turn: pi::Turn::default(),
     }
 }
 
@@ -733,6 +739,7 @@ fn events_for(st: &mut Stream, v: &serde_json::Value) -> Vec<Event> {
         // agy names its session nowhere in the transcript, so the id derived
         // from the path is not a fallback here but the only source.
         Source::Agy => agy::normalize(v, &st.fallback),
+        Source::Pi => pi::normalize(v, &st.fallback, &mut st.pi_turn),
     }
 }
 
@@ -835,9 +842,17 @@ fn inbox_events(v: &serde_json::Value, panes: &mut BTreeMap<String, register::Pa
         // and lose them without a sound. Reading the file here has neither
         // problem, and the observer is already reading it anyway.
         "turn_end" => {
-            let (result, result_full) = match g("transcript") {
-                t if t.is_empty() => (None, None),
-                t => agy::last_answer(&agy::transcript_path(&t)),
+            let (result, result_full) = match (g("source").as_str(), g("transcript")) {
+                // pi's transcript closes its own turns, all but one kind: a
+                // turn whose last attempt failed. Settling is reported for
+                // every turn, and closes only that one — anything else would
+                // end a turn the transcript has already ended.
+                ("pi", t) => match pi::settled_end(std::path::Path::new(&t)) {
+                    Some(answer) => answer,
+                    None => return Vec::new(),
+                },
+                (_, t) if t.is_empty() => (None, None),
+                (_, t) => agy::last_answer(&agy::transcript_path(&t)),
             };
             // Identity rides along because it is the only place agy publishes
             // it: its transcript names neither the working directory nor the
