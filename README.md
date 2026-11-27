@@ -165,8 +165,10 @@ Every artifact has a bounded role:
 |---|---|---|
 | `events.jsonl` | Active verbose event generation | Rotates at 64 MiB |
 | `events.jsonl.*.sealed` | Recent verbose history | Seven days and 512 MiB total with the active log |
-| `completions.json` | Generation watermark plus ordered `turn_end` results for `wait` | Seven days, 10,000 records, 64 MiB |
-| `cursors.json` | Restart-safe transcript publication offsets | 10,000 existing transcripts |
+| `completions.json` | Generation watermark plus ordered `turn_end` results for `wait`, as last folded | Seven days, 10,000 records, 64 MiB |
+| `completions.journal` | Turns that have ended since that fold, one line each | Folded in at an eighth of those limits |
+| `cursors.json` | Restart-safe transcript publication offsets, as last folded | 10,000 existing transcripts |
+| `cursors.journal` | Cursors that have moved since that fold | Folded in once as large as `cursors.json` |
 | `hook-spool/*.ready` | Lock-free durable hook ingress | Drained immediately; abandoned records age out after seven days or 64 MiB |
 | `inbox.jsonl` | Retained hook facts needed to reconstruct state | Seven days for timestamped records, 10,000 records, 64 MiB |
 | `register.jsonl` | Newest known registration per session | 10,000 sessions |
@@ -176,8 +178,24 @@ and `--log-max-days`. The generation size is automatically clamped to the total
 cap. Follow the active pathname with `tail -F`, not `tail -f`: rotation renames a
 complete old generation and creates a new `events.jsonl`.
 
-`wait` does not read the verbose log. It takes a generation watermark from
-`completions.json`, before resolving the session, and selects the first matching
+The observer does not rewrite a file to change one record in it.
+`completions.json` and `cursors.json` are each a base with a journal beside it:
+a change is appended to the journal, and the base is rewritten, and its journal
+started again, only once the journal has grown enough to be worth it. So the
+base alone is not current. Read it together with its journal, or ask `agentbus
+wait`, which does. A journal's first line names the base it extends (the
+base's `journal` field); one naming any other base is left over from an
+interrupted fold or an older build, and is to be ignored whole.
+
+For the same reason a bound above is where a file is trimmed *to*, not a line
+it never crosses. `inbox.jsonl`, `register.jsonl` and the completion index may
+run an eighth past a bound before being rewritten back to it, and until then
+`register.jsonl` can hold more than one line for a session; the last one wins.
+Holding each bound exactly meant rewriting the whole file for every record
+that arrived once it was full.
+
+`wait` does not read the verbose log. It takes a generation watermark from the
+completion index, before resolving the session, and selects the first matching
 completion after that generation. This keeps rotation out of the supervision
 correctness path. A `--since` older than retained completion history fails
 explicitly as `expired` (exit 1) instead of silently returning a newer or stale

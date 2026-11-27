@@ -71,6 +71,7 @@ impl MultiTail {
         });
     }
 
+    #[cfg(test)]
     pub fn checkpoints(&self) -> Vec<(PathBuf, TailCheckpoint)> {
         self.cursors
             .iter()
@@ -84,6 +85,16 @@ impl MultiTail {
                 )
             })
             .collect()
+    }
+
+    /// Where one followed file stands: the offset read to, and what was read
+    /// past the last complete line. Borrowed rather than copied, because the
+    /// observer asks about every live file on every pass and the answer is
+    /// nearly always that nothing moved.
+    pub fn position(&self, path: &Path) -> Option<(u64, &[u8])> {
+        self.cursors
+            .get(path)
+            .map(|cursor| (cursor.offset, cursor.partial.as_slice()))
     }
 
     /// Rebase a journal cursor after the observer atomically compacts a file it

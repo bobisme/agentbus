@@ -11,12 +11,13 @@
 //! drains two logical destinations with different truth semantics:
 //!
 //!   register.jsonl — idempotent facts (this session lives in this pane),
-//!                    compacted to the newest fact per session.
+//!                    the newest per session winning, and compacted to it.
 //!   inbox.jsonl    — retained events (a subagent started), bounded and tailed
 //!                    like a transcript.
 //!
 //! Every path exits 0. A monitoring hook must never be able to wedge an agent.
 
+use crate::journal::DRIFT;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
@@ -619,22 +620,39 @@ fn spool_ids(path: &Path) -> BTreeSet<String> {
 }
 
 /// Compact the observer-owned inbox after its current cursor has consumed it.
+///
+/// Only once a bound has been overshot by an eighth, and then back to the
+/// bound itself. This runs after every drain, and an inbox holding its limit
+/// of records has one too many after every drain: trimmed exactly, the whole
+/// file was rewritten for each hook that fired, to drop one line from the
+/// front. The same goes for age, where under steady traffic some record is
+/// always just past seven days.
 pub fn compact_inbox(path: &Path, now: u64) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
     let cutoff = now.saturating_sub(JOURNAL_MAX_AGE_SECS);
+    let overdue = cutoff.saturating_sub(JOURNAL_MAX_AGE_SECS / DRIFT as u64);
+    let mut stale = false;
+    let mut held = 0;
     let mut lines: Vec<String> = text
         .lines()
         .filter_map(|line| {
             let value = serde_json::from_str::<Value>(line).ok()?;
+            held += 1;
             let queued = value.get("_spooled_at").and_then(Value::as_u64);
+            stale |= queued.is_some_and(|timestamp| timestamp < overdue);
             if queued.is_some_and(|timestamp| timestamp < cutoff) {
                 return None;
             }
             Some(value.to_string())
         })
         .collect();
+    let crowded = held > JOURNAL_MAX_RECORDS + JOURNAL_MAX_RECORDS / DRIFT
+        || text.len() > JOURNAL_MAX_BYTES + JOURNAL_MAX_BYTES / DRIFT;
+    if !stale && !crowded {
+        return false;
+    }
     if lines.len() > JOURNAL_MAX_RECORDS {
         lines.drain(..lines.len() - JOURNAL_MAX_RECORDS);
     }
@@ -839,17 +857,65 @@ mod tests {
         assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
     }
 
+    /// A record queued at `at`, as `drain_to_journals` writes one.
+    fn queued(session: &str, at: u64) -> String {
+        json!({"kind": "state", "session": session, "_spooled_at": at}).to_string() + "\n"
+    }
+
+    const SLACK: u64 = JOURNAL_MAX_AGE_SECS / DRIFT as u64;
+
     #[test]
     fn inbox_compaction_expires_timestamped_history() {
         let (_, _, inbox) = fixture("compact");
-        std::fs::write(
-            &inbox,
-            "{\"kind\":\"state\",\"session\":\"old\",\"_spooled_at\":1}\n{\"kind\":\"state\",\"session\":\"new\",\"_spooled_at\":1000}\n",
-        )
-        .unwrap();
-        assert!(compact_inbox(&inbox, 1000 + JOURNAL_MAX_AGE_SECS));
+        // `old` is past the age limit by more than the slack; `aged` is past
+        // it too, but not by enough to have caused a rewrite on its own.
+        let now = 10 + JOURNAL_MAX_AGE_SECS + SLACK + 1;
+        let text = queued("old", 10) + &queued("aged", 5 + SLACK) + &queued("new", now);
+        std::fs::write(&inbox, text).unwrap();
+        assert!(compact_inbox(&inbox, now));
         let text = std::fs::read_to_string(inbox).unwrap();
         assert!(!text.contains("old"));
+        // Once it does rewrite, everything past the limit goes.
+        assert!(!text.contains("aged"));
         assert!(text.contains("new"));
+    }
+
+    #[test]
+    fn a_record_just_past_the_age_limit_is_not_worth_a_rewrite() {
+        let (_, _, inbox) = fixture("compact-slack");
+        // The last moment `aged` is left alone, then the first it is not.
+        let last = 10 + JOURNAL_MAX_AGE_SECS + SLACK;
+        let text = queued("aged", 10) + &queued("new", last);
+        std::fs::write(&inbox, &text).unwrap();
+        let before = crate::journal::Stamp::of(&inbox);
+        assert!(!compact_inbox(&inbox, last));
+        assert_eq!(crate::journal::Stamp::of(&inbox), before);
+        assert!(compact_inbox(&inbox, last + 1));
+        assert_eq!(std::fs::read_to_string(inbox).unwrap(), queued("new", last));
+    }
+
+    /// The case that used to rewrite the whole inbox for every hook: full,
+    /// and one record arrives.
+    #[test]
+    fn a_full_inbox_is_trimmed_once_per_eighth_not_once_per_record() {
+        let (_, _, inbox) = fixture("compact-full");
+        let mut text: String = (0..JOURNAL_MAX_RECORDS)
+            .map(|n| queued(&format!("s{n}"), 100))
+            .collect();
+        let allowed = JOURNAL_MAX_RECORDS + JOURNAL_MAX_RECORDS / DRIFT;
+        for n in JOURNAL_MAX_RECORDS..allowed {
+            text += &queued(&format!("s{n}"), 100);
+        }
+        std::fs::write(&inbox, &text).unwrap();
+        assert!(!compact_inbox(&inbox, 100));
+
+        text += &queued("last", 100);
+        std::fs::write(&inbox, &text).unwrap();
+        assert!(compact_inbox(&inbox, 100));
+        let kept = std::fs::read_to_string(&inbox).unwrap();
+        assert_eq!(kept.lines().count(), JOURNAL_MAX_RECORDS);
+        // Oldest first out, newest kept.
+        assert!(!kept.contains("\"s0\""));
+        assert!(kept.contains("\"last\""));
     }
 }

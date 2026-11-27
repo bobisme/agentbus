@@ -14,7 +14,6 @@
 
 use crate::register;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -605,8 +604,9 @@ pub fn describe_miss(f: &Filter, r: &Resolved) -> String {
     }
 }
 
-/// Sessions keyed by id, for callers folding the snapshot themselves.
-pub fn by_id(loc: &Locations) -> BTreeMap<String, Session> {
+/// Sessions keyed by id.
+#[cfg(test)]
+pub fn by_id(loc: &Locations) -> std::collections::BTreeMap<String, Session> {
     all(loc)
         .unwrap_or_default()
         .into_iter()

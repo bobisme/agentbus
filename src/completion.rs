@@ -1,13 +1,29 @@
 //! Bounded completion history and generation watermarks for `agentbus wait`.
 //!
-//! This projection is deliberately separate from the verbose event log. It is
-//! atomically replaced, small enough to read on every wait poll, and carries a
-//! monotone generation so a waiter can take its watermark before resolving a
-//! session without racing a fast turn.
+//! This projection is deliberately separate from the verbose event log. It
+//! carries a monotone generation so a waiter can take its watermark before
+//! resolving a session without racing a fast turn.
+//!
+//! On disk it is a base and a journal (see `journal`). It was one file,
+//! replaced whole for every turn that ended and read whole on every poll of
+//! every waiter — fine at a few records, and at the ten thousand it is
+//! allowed to hold, six megabytes written per turn and forty read per second
+//! per waiter. Now a turn ending appends its one record (`Publisher`), and a
+//! waiter reads what was appended since it last looked (`Reader`).
+//!
+//! What a reader sees is the base as last folded plus every record since,
+//! so between folds it holds somewhat more history than the limits allow: the
+//! publisher prunes its own copy on every push, but the files are pruned only
+//! by a fold. That is the lazy side of the same contract, not a departure
+//! from it. The base's `floor` and `pruned_epoch` describe exactly what that
+//! base discarded, nothing after it has been discarded at all, and so a
+//! lookup answers `Expired` precisely when the record it wanted is gone.
 
 use crate::event::{self, Event, Kind};
+use crate::journal::{self, Stamp, DRIFT};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// Bumped only when a field is renamed, removed or changes meaning, the rule
 /// `event::SNAPSHOT_VERSION` follows. `pruned_epoch` arrived under 1 without
@@ -77,21 +93,26 @@ impl Index {
         }
     }
 
+    /// Everything published at `path`: the base, and the journal extending it.
     pub fn load(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        Self::decode(&text)
+        View::read(path, journal::open(&journal::path_for(path))).index
     }
 
     /// The inverse of `encode`. Limits are not persisted, so these are always
     /// the defaults; a caller with others reapplies them.
+    #[cfg(test)]
     fn decode(text: &str) -> Self {
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return Self::default();
+        Self::decode_base(text).0
+    }
+
+    /// A base file, and the token of the journal that extends it. A base
+    /// written before journals existed, or by a build without them, has none.
+    fn decode_base(text: &str) -> (Self, Option<String>) {
+        let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+            return (Self::default(), None);
         };
         if value.get("version").and_then(Value::as_u64) != Some(VERSION) {
-            return Self::default();
+            return (Self::default(), None);
         }
         let generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
         let floor = value
@@ -99,22 +120,46 @@ impl Index {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        let records = value
-            .get("records")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let records = match value.get_mut("records").map(Value::take) {
+            Some(Value::Array(records)) => records,
+            _ => Vec::new(),
+        };
         let pruned_epoch = match value.get("pruned_epoch") {
             Some(field) => field.as_u64(),
             None => legacy_pruned_epoch(floor, &records),
         };
-        Self {
+        let token = value
+            .get("journal")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let index = Self {
             generation,
             floor,
             pruned_epoch,
             records,
             limits: Limits::default(),
+        };
+        (index, token)
+    }
+
+    /// Take one journal line: a record published after the base was written.
+    ///
+    /// Anything at or below the generation already held is passed over, so
+    /// reading a line twice, or one the base had already folded in, is
+    /// harmless. Nothing is pruned here: see the module's note on what a
+    /// reader holds between folds.
+    fn absorb(&mut self, line: &str) {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(generation) = record.get("generation").and_then(Value::as_u64) else {
+            return;
+        };
+        if generation <= self.generation {
+            return;
         }
+        self.generation = generation;
+        self.records.push(record);
     }
 
     pub fn push_events(&mut self, events: &[Event], now: u64) -> bool {
@@ -197,26 +242,29 @@ impl Index {
         }
     }
 
-    pub fn encode(&self) -> String {
-        serde_json::to_string(&json!({
+    fn document(&self, token: Option<&str>) -> String {
+        let mut document = json!({
             "version": VERSION,
             "generation": self.generation,
             "floor": self.floor,
             "pruned_epoch": self.pruned_epoch,
             "records": self.records,
-        }))
-        .unwrap_or_default()
+        });
+        if let Some(token) = token {
+            document["journal"] = json!(token);
+        }
+        serde_json::to_string(&document).unwrap_or_default()
     }
 
+    pub fn encode(&self) -> String {
+        self.document(None)
+    }
+
+    /// The whole index as one base file with no journal: what a build before
+    /// journals published, and so what a reader must still follow.
+    #[cfg(test)]
     pub fn write_atomic(&self, path: &Path) -> bool {
-        let Some(dir) = path.parent() else {
-            return false;
-        };
-        if std::fs::create_dir_all(dir).is_err() {
-            return false;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, self.encode()).is_ok() && std::fs::rename(tmp, path).is_ok()
+        journal::replace(path, &self.encode(), false)
     }
 
     fn prune(&mut self, now: u64) {
@@ -252,6 +300,233 @@ impl Index {
         if let Some(epoch) = record_epoch(&removed) {
             self.pruned_epoch = Some(self.pruned_epoch.map_or(epoch, |seen| seen.max(epoch)));
         }
+    }
+}
+
+/// What one read of the two files found, and how to tell whether they have
+/// changed since.
+struct View {
+    index: Index,
+    base: Option<Stamp>,
+    journal: Option<Stamp>,
+    /// Just past the last journal line taken.
+    offset: u64,
+    /// Whether that journal extends that base. If not, the base stands alone
+    /// and the journal has nothing to add until one of them is replaced.
+    follows: bool,
+}
+
+impl View {
+    /// Read both files from the start. The journal is handed in already
+    /// open, so the caller's test of whether it has changed and this read of
+    /// it concern the same file.
+    ///
+    /// The journal is read first, and the order is the whole of the safety
+    /// argument. A fold replaces the base and then the journal; whichever
+    /// journal this is, the base read after it is the one it extends or a
+    /// later one, and a later one already holds everything this journal says
+    /// (their tokens differ, and the journal is dropped). Read the other way
+    /// round, a fold landing between the two reads would pair the old base
+    /// with the new journal, and the view would have lost every record of the
+    /// journal that fold consumed — a step backwards, from which `wait` would
+    /// take a watermark too low and then report a turn that had already ended
+    /// before it was asked as the one it was asked about.
+    fn read(base: &Path, journal: Option<(std::fs::File, Stamp)>) -> Self {
+        let (lines, offset, journal) = match journal {
+            Some((mut file, stamp)) => {
+                let (lines, offset) = journal::read_from(&mut file, 0);
+                (lines, offset, Some(stamp))
+            }
+            None => (Vec::new(), 0, None),
+        };
+        let mut text = String::new();
+        let stamp = std::fs::File::open(base).ok().and_then(|mut file| {
+            let stamp = Stamp::of_file(&file)?;
+            file.read_to_string(&mut text).ok()?;
+            Some(stamp)
+        });
+        let (mut index, token) = match stamp {
+            Some(_) => Index::decode_base(&text),
+            None => (Index::default(), None),
+        };
+        let follows =
+            token.is_some() && lines.first().and_then(|line| journal::extends(line)) == token;
+        if follows {
+            for line in &lines[1..] {
+                index.absorb(line);
+            }
+        }
+        Self {
+            index,
+            base: stamp,
+            journal,
+            offset,
+            follows,
+        }
+    }
+}
+
+/// A reader's copy of the published index, kept current as cheaply as the
+/// files allow.
+///
+/// `wait` asks every 150 ms, and what it used to do each time was read and
+/// parse the entire index. Now it compares what the two files are with what
+/// they were. Unchanged, and the only possible news is at the end of the
+/// journal, so that is all that is read. Either one replaced — a fold, or a
+/// publisher without journals rewriting the base — and both are read again.
+pub struct Reader {
+    base: PathBuf,
+    journal: PathBuf,
+    view: Option<View>,
+}
+
+impl Reader {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            base: path.to_path_buf(),
+            journal: journal::path_for(path),
+            view: None,
+        }
+    }
+
+    /// The index as published now.
+    pub fn refresh(&mut self) -> &Index {
+        let journal = journal::open(&self.journal);
+        let base = Stamp::of(&self.base);
+        let unchanged = self.view.as_ref().is_some_and(|view| {
+            let same_journal = match (&journal, &view.journal) {
+                (Some((_, now)), Some(then)) => now.same_file(then),
+                (None, None) => true,
+                _ => false,
+            };
+            // Both, not the journal alone. A journal's identity is an inode
+            // number, which the filesystem may hand to a later journal; the
+            // base's stamp carries its size and time as well, and every fold
+            // changes it.
+            same_journal && base == view.base
+        });
+        match (&mut self.view, journal) {
+            (Some(view), journal) if unchanged => {
+                if let (true, Some((mut file, _))) = (view.follows, journal) {
+                    let (lines, offset) = journal::read_from(&mut file, view.offset);
+                    for line in &lines {
+                        view.index.absorb(line);
+                    }
+                    view.offset = offset;
+                }
+            }
+            (_, journal) => self.view = Some(View::read(&self.base, journal)),
+        }
+        &self.view.as_ref().expect("a view was just read").index
+    }
+}
+
+/// The publisher's index, and its two files.
+pub struct Publisher {
+    index: Index,
+    base: PathBuf,
+    journal: PathBuf,
+    /// Records pushed and not yet on disk, encoded, in order.
+    pending: Vec<String>,
+    /// Whether the journal on disk extends the base on disk, so that a line
+    /// appended to it is a line readers will apply.
+    journal_live: bool,
+    journal_records: usize,
+    journal_bytes: u64,
+}
+
+impl Publisher {
+    /// Takes up where the files leave off. Writes nothing: a process that is
+    /// not the publisher opens them too.
+    pub fn open(path: &Path) -> Self {
+        Self {
+            index: Index::load(path),
+            base: path.to_path_buf(),
+            journal: journal::path_for(path),
+            pending: Vec::new(),
+            journal_live: false,
+            journal_records: 0,
+            journal_bytes: 0,
+        }
+    }
+
+    pub fn push_events(&mut self, events: &[Event], now: u64) -> bool {
+        let before = self.index.generation;
+        if !self.index.push_events(events, now) {
+            return false;
+        }
+        // Pruning takes the oldest records, so what was just pushed is still
+        // here to be journalled — unless the new records were themselves
+        // past keeping, and went as they arrived. Readers have to be told
+        // the floor moved over records they will never be shown, and a
+        // journal can only add records. The next publish folds instead.
+        if self.index.floor > before.saturating_add(1) {
+            self.journal_live = false;
+        }
+        let fresh = self
+            .index
+            .records
+            .iter()
+            .rev()
+            .take_while(|record| {
+                record
+                    .get("generation")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|generation| generation > before)
+            })
+            .count();
+        let from = self.index.records.len() - fresh;
+        self.pending
+            .extend(self.index.records[from..].iter().map(Value::to_string));
+        true
+    }
+
+    /// Put on disk what was pushed since the last publish.
+    ///
+    /// Normally an append of those records. The base is rewritten once the
+    /// journal amounts to an eighth of what the index may hold, which is how
+    /// far the files are allowed to run past the limits.
+    pub fn publish(&mut self, now: u64) -> bool {
+        if self.journal_live {
+            if self.pending.is_empty() {
+                return true;
+            }
+            let limits = self.index.limits;
+            let room = self.journal_records < (limits.max_records / DRIFT).max(1)
+                && self.journal_bytes < (limits.max_bytes / DRIFT) as u64;
+            if room {
+                if let Some(bytes) = journal::append(&self.journal, &self.pending) {
+                    self.journal_records += self.pending.len();
+                    self.journal_bytes += bytes;
+                    self.pending.clear();
+                    return true;
+                }
+            }
+            // Full, or an append failed part-way and nothing after it can
+            // be trusted. Either way the fold does not need the journal.
+            self.journal_live = false;
+        }
+        self.fold(now)
+    }
+
+    /// Rewrite the base from memory, pruned, and start the journal again.
+    ///
+    /// Pruned here and not only on a push: what was loaded is the files'
+    /// lazier view, and a publisher restarted often enough never to fill a
+    /// journal would otherwise write that view back a journal longer each
+    /// time, without limit.
+    pub fn fold(&mut self, now: u64) -> bool {
+        self.index.prune(now);
+        let token = journal::token();
+        if !journal::replace(&self.base, &self.index.document(Some(&token)), true) {
+            return false;
+        }
+        // The base holds everything now, whatever becomes of the journal.
+        self.pending.clear();
+        self.journal_records = 0;
+        self.journal_bytes = 0;
+        self.journal_live = journal::start(&self.journal, &token);
+        true
     }
 }
 
@@ -1194,5 +1469,453 @@ mod tests {
         let record = pushed_result(&full);
         assert_eq!(record["result_full"], json!(full));
         assert!(record.get("result_truncated").is_none());
+    }
+
+    /// The index as two files: what the publisher writes, and what a reader
+    /// makes of it, including the states a crash or another build leaves.
+    mod files {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        const NOW: u64 = 30;
+
+        fn now() -> u64 {
+            at(NOW)
+        }
+
+        fn fresh(name: &str) -> PathBuf {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "agentbus-completion-files-{}-{name}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.join("completions.json")
+        }
+
+        /// A publisher as the observer starts one: opened, then folded.
+        fn started(path: &Path, limits: Limits) -> Publisher {
+            let mut publisher = Publisher::open(path);
+            publisher.index.limits = limits;
+            assert!(publisher.fold(now()));
+            publisher
+        }
+
+        fn push(publisher: &mut Publisher, session: &str, count: u64) {
+            let events: Vec<Event> = (0..count).map(|n| completion(session, n)).collect();
+            assert!(publisher.push_events(&events, now()));
+            assert!(publisher.publish(now()));
+        }
+
+        fn generations(index: &Index) -> Vec<u64> {
+            index
+                .records
+                .iter()
+                .map(|record| record["generation"].as_u64().unwrap())
+                .collect()
+        }
+
+        fn up_to(records: usize) -> Limits {
+            Limits {
+                max_records: records,
+                ..unbounded()
+            }
+        }
+
+        #[test]
+        fn a_turn_ending_is_appended_and_the_base_left_alone() {
+            let path = fresh("append");
+            let mut publisher = started(&path, Limits::default());
+            let base = Stamp::of(&path);
+            push(&mut publisher, "a", 1);
+            assert_eq!(Stamp::of(&path), base, "the base was rewritten");
+            let loaded = Index::load(&path);
+            assert_eq!(loaded.generation, 1);
+            assert!(matches!(loaded.first_after("a", 0), Lookup::Found(_)));
+            // The base alone, as a build without journals reads it, does not
+            // have the record yet. That is the cost of not rewriting it.
+            let base_only = Index::decode(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!(base_only.generation, 0);
+        }
+
+        #[test]
+        fn a_reader_follows_appends_a_fold_and_a_restart() {
+            let path = fresh("follow");
+            let mut publisher = started(&path, Limits::default());
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().generation, 0);
+            push(&mut publisher, "a", 1);
+            assert_eq!(reader.refresh().generation, 1);
+            push(&mut publisher, "a", 2);
+            assert_eq!(reader.refresh().generation, 3);
+            assert!(publisher.fold(now()));
+            assert_eq!(generations(reader.refresh()), [1, 2, 3]);
+            push(&mut publisher, "a", 1);
+            assert_eq!(reader.refresh().generation, 4);
+
+            // The observer restarts between two polls of the same waiter.
+            drop(publisher);
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 1);
+            assert_eq!(generations(reader.refresh()), [1, 2, 3, 4, 5]);
+        }
+
+        /// A build from before journals is still running as the observer
+        /// while this one is installed and asked to wait.
+        #[test]
+        fn a_reader_follows_a_publisher_that_only_rewrites_the_base() {
+            let path = fresh("legacy-writer");
+            let mut index = Index::default();
+            index.push_events(&[completion("a", 1)], now());
+            assert!(index.write_atomic(&path));
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().generation, 1);
+            index.push_events(&[completion("a", 2)], now());
+            assert!(index.write_atomic(&path));
+            assert_eq!(generations(reader.refresh()), [1, 2]);
+        }
+
+        /// The reverse: a build without journals takes over as the observer.
+        /// It loads the base alone, so it numbers its own turns from there,
+        /// over generations the journal it never read already used.
+        #[test]
+        fn a_journal_is_ignored_once_its_base_was_rewritten_without_it() {
+            let path = fresh("legacy-takeover");
+            let mut publisher = started(&path, Limits::default());
+            let mut reader = Reader::new(&path);
+            push(&mut publisher, "ours", 2);
+            assert_eq!(reader.refresh().generation, 2);
+
+            let mut old = Index::decode(&std::fs::read_to_string(&path).unwrap());
+            old.push_events(&[completion("theirs", 5)], now());
+            assert!(old.write_atomic(&path));
+            for index in [reader.refresh().clone(), Index::load(&path)] {
+                assert_eq!(generations(&index), [1]);
+                assert_eq!(index.records[0]["session"], json!("theirs"));
+            }
+        }
+
+        /// A fold writes the base and then starts the journal. Stopped
+        /// between the two, it leaves the new base beside the journal the
+        /// base has already absorbed.
+        #[test]
+        fn a_fold_stopped_before_its_journal_started_shows_the_new_base() {
+            let path = fresh("interrupted");
+            let journal = journal::path_for(&path);
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 1);
+            let absorbed = std::fs::read(&journal).unwrap();
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().generation, 1);
+
+            push(&mut publisher, "a", 1);
+            assert!(publisher.fold(now()));
+            std::fs::write(&journal, &absorbed).unwrap();
+            assert_eq!(generations(&Index::load(&path)), [1, 2]);
+            assert_eq!(generations(reader.refresh()), [1, 2]);
+            // And once the observer is back, what it publishes is followed.
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 1);
+            assert_eq!(generations(reader.refresh()), [1, 2, 3]);
+        }
+
+        /// The same fold, watched by a waiter that polls in the middle of it
+        /// and again after it finishes. The base it holds is already the new
+        /// one, so the base no longer changes — and the journal that then
+        /// replaces the old one is the only sign there is anything to read.
+        /// Missing it leaves the waiter on the base for good, deaf to every
+        /// turn that ends until the next fold.
+        #[test]
+        fn a_reader_that_polled_mid_fold_follows_the_journal_that_fold_starts() {
+            let path = fresh("mid-fold");
+            let journal = journal::path_for(&path);
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 1);
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().generation, 1);
+
+            // The fold's first half: a new base, the old journal still there.
+            let old_journal = std::fs::read(&journal).unwrap();
+            push(&mut publisher, "a", 1);
+            assert!(publisher.fold(now()));
+            let new_journal = std::fs::read(&journal).unwrap();
+            std::fs::write(&journal, &old_journal).unwrap();
+            assert_eq!(generations(reader.refresh()), [1, 2]);
+
+            // Its second half, and then a turn ending.
+            assert!(journal::replace(
+                &journal,
+                std::str::from_utf8(&new_journal).unwrap(),
+                false
+            ));
+            push(&mut publisher, "a", 1);
+            assert_eq!(generations(reader.refresh()), [1, 2, 3]);
+        }
+
+        /// Whatever journal is lying there when a publisher opens, it has
+        /// not started it and may not append to it. Here it is one no base
+        /// vouches for, where an appended record would be read by nobody.
+        #[test]
+        fn a_publisher_never_appends_to_a_journal_it_did_not_start() {
+            let path = fresh("foreign-journal");
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 1);
+            let mut old = Index::decode(&std::fs::read_to_string(&path).unwrap());
+            old.push_events(&[completion("theirs", 5)], now());
+            assert!(old.write_atomic(&path));
+
+            let mut publisher = Publisher::open(&path);
+            assert!(publisher.push_events(&[completion("ours", 6)], now()));
+            assert!(publisher.publish(now()));
+            let loaded = Index::load(&path);
+            assert_eq!(generations(&loaded), [1, 2]);
+            assert_eq!(loaded.records[1]["session"], json!("ours"));
+        }
+
+        /// A generation only ever goes up. `wait` holds one as its
+        /// watermark, so a line that would take it back — read twice, or
+        /// written by something else — is not applied.
+        #[test]
+        fn a_journal_line_cannot_take_the_generation_backwards() {
+            let mut index = Index::default();
+            index.absorb(r#"{"generation":3,"session":"a"}"#);
+            index.absorb(r#"{"generation":3,"session":"again"}"#);
+            index.absorb(r#"{"generation":2,"session":"earlier"}"#);
+            index.absorb(r#"{"session":"unnumbered"}"#);
+            index.absorb("not json");
+            assert_eq!((index.generation, generations(&index)), (3, vec![3]));
+            index.absorb(r#"{"generation":4,"session":"a"}"#);
+            assert_eq!((index.generation, generations(&index)), (4, vec![3, 4]));
+        }
+
+        #[test]
+        fn a_line_still_being_appended_is_read_once_it_is_whole() {
+            let path = fresh("torn");
+            let journal = journal::path_for(&path);
+            let mut publisher = started(&path, Limits::default());
+            push(&mut publisher, "a", 2);
+            let whole = std::fs::read(&journal).unwrap();
+            let cut = whole.len() - 20;
+            std::fs::write(&journal, &whole[..cut]).unwrap();
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().generation, 1);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .unwrap();
+            std::io::Write::write_all(&mut file, &whole[cut..]).unwrap();
+            assert_eq!(generations(reader.refresh()), [1, 2]);
+        }
+
+        #[test]
+        fn the_base_is_rewritten_an_eighth_at_a_time_not_once_per_turn() {
+            let path = fresh("eighth");
+            let mut publisher = started(&path, up_to(64));
+            let mut rewrites = 0;
+            let mut base = Stamp::of(&path);
+            for turn in 1..=640u64 {
+                push(&mut publisher, "a", 1);
+                let after = Stamp::of(&path);
+                rewrites += usize::from(after != base);
+                base = after;
+                let loaded = Index::load(&path);
+                assert_eq!(loaded.generation, turn);
+                assert!(loaded.records.len() <= 64 + 64 / DRIFT);
+            }
+            // A journal of eight records, then a fold on the ninth.
+            assert_eq!(rewrites, 640 / (64 / DRIFT + 1));
+            assert!(publisher.fold(now()));
+            assert_eq!(Index::load(&path).records.len(), 64);
+        }
+
+        /// What `fold` prunes for. Each run loads the files' lazier view; if
+        /// it wrote that back unpruned, a publisher restarted before its
+        /// journal filled would grow the base by a journal every time.
+        #[test]
+        fn restarting_never_writes_back_more_than_the_limits_allow() {
+            let path = fresh("restarts");
+            for _ in 0..40 {
+                let mut publisher = started(&path, up_to(16));
+                push(&mut publisher, "a", 2);
+            }
+            assert_eq!(Index::load(&path).generation, 80);
+            assert!(Index::load(&path).records.len() <= 16 + 2);
+        }
+
+        /// A journal can add records and nothing else. A turn that is past
+        /// keeping when it arrives moves the floor without leaving a record,
+        /// and readers have to see that floor or they wait for nothing.
+        #[test]
+        fn a_record_discarded_as_it_arrives_still_moves_the_published_floor() {
+            let path = fresh("expired-on-arrival");
+            let mut publisher = started(
+                &path,
+                Limits {
+                    max_age_secs: 20,
+                    ..unbounded()
+                },
+            );
+            let mut reader = Reader::new(&path);
+            assert_eq!(reader.refresh().first_after("a", 0), Lookup::Pending);
+            assert!(publisher.push_events(&[completion("a", 10)], at(31)));
+            assert!(publisher.publish(at(31)));
+            assert_eq!(
+                reader.refresh().first_after("a", 0),
+                Lookup::Expired { floor: 2 }
+            );
+        }
+
+        /// Random histories of an observer publishing, folding, restarting
+        /// and being replaced for a while by a build without journals, with
+        /// one waiter's reader open throughout and polling only now and then.
+        ///
+        /// After every step, a fresh load holds exactly what has been
+        /// published: its generation is the publisher's, and its records run
+        /// without a gap from its floor to that generation, within the limit
+        /// and the journal's allowance. Whenever the reader polls it agrees
+        /// with a fresh load. And while one line of publishers runs, a
+        /// reader never sees a generation lower than one it has already
+        /// seen, which is what `wait` takes its watermark on trust of.
+        mod property {
+            use super::*;
+            use proptest::prelude::*;
+
+            #[derive(Clone, Debug)]
+            enum Op {
+                Push(u64),
+                Fold,
+                Restart,
+                Legacy(u64),
+                Poll,
+            }
+
+            fn op() -> impl Strategy<Value = Op> {
+                prop_oneof![
+                    6 => (1u64..=3).prop_map(Op::Push),
+                    1 => Just(Op::Fold),
+                    1 => Just(Op::Restart),
+                    1 => (1u64..=3).prop_map(Op::Legacy),
+                    3 => Just(Op::Poll),
+                ]
+            }
+
+            #[derive(Default)]
+            struct Seen {
+                appended: AtomicUsize,
+                folded_when_full: AtomicUsize,
+                followed_an_append: AtomicUsize,
+                reread_after_a_fold: AtomicUsize,
+                legacy: AtomicUsize,
+                pruned: AtomicUsize,
+            }
+
+            fn run(max_records: usize, ops: &[Op], seen: &Seen) -> Result<(), TestCaseError> {
+                let limits = up_to(max_records);
+                let allowance = (max_records / DRIFT).max(1) + 3;
+                let path = fresh("property");
+                let mut publisher = started(&path, limits);
+                let mut reader = Reader::new(&path);
+                let mut published = 0u64;
+                let mut last_seen = 0u64;
+                let mut base_at_poll = Stamp::of(&path);
+                for op in ops {
+                    let base = Stamp::of(&path);
+                    match op {
+                        Op::Push(count) => {
+                            push(&mut publisher, "a", *count);
+                            published += count;
+                            if Stamp::of(&path) == base {
+                                seen.appended.fetch_add(1, Relaxed);
+                            } else {
+                                seen.folded_when_full.fetch_add(1, Relaxed);
+                            }
+                        }
+                        Op::Fold => prop_assert!(publisher.fold(now())),
+                        Op::Restart => publisher = started(&path, limits),
+                        Op::Legacy(count) => {
+                            // It reads the base alone, publishes by rewriting
+                            // it, and then this build takes over again.
+                            let text = std::fs::read_to_string(&path).unwrap();
+                            let mut old = Index::decode(&text);
+                            old.limits = limits;
+                            let events: Vec<Event> =
+                                (0..*count).map(|n| completion("a", n)).collect();
+                            old.push_events(&events, now());
+                            prop_assert!(old.write_atomic(&path));
+                            published = old.generation;
+                            // Generations start over from the base; a reader
+                            // cannot be asked not to notice.
+                            last_seen = 0;
+                            publisher = started(&path, limits);
+                            seen.legacy.fetch_add(1, Relaxed);
+                        }
+                        Op::Poll => {
+                            let before = reader.view.as_ref().map(|view| view.offset);
+                            let folded = Stamp::of(&path) != base_at_poll;
+                            let view = reader.refresh().clone();
+                            let after = reader.view.as_ref().map(|view| view.offset);
+                            prop_assert_eq!(view.generation, published);
+                            prop_assert_eq!(generations(&view), generations(&Index::load(&path)));
+                            prop_assert_eq!(view.floor, Index::load(&path).floor);
+                            prop_assert!(view.generation >= last_seen);
+                            last_seen = view.generation;
+                            if folded {
+                                seen.reread_after_a_fold.fetch_add(1, Relaxed);
+                            } else if after > before {
+                                seen.followed_an_append.fetch_add(1, Relaxed);
+                            }
+                            base_at_poll = Stamp::of(&path);
+                        }
+                    }
+                    let loaded = Index::load(&path);
+                    let held = generations(&loaded);
+                    prop_assert_eq!(loaded.generation, published);
+                    prop_assert!(held.windows(2).all(|pair| pair[1] == pair[0] + 1));
+                    if let (Some(first), Some(last)) = (held.first(), held.last()) {
+                        prop_assert_eq!(*first, loaded.floor);
+                        prop_assert_eq!(*last, published);
+                    } else {
+                        prop_assert_eq!(loaded.floor, published + 1);
+                    }
+                    prop_assert!(held.len() <= max_records + allowance);
+                    if loaded.floor > 1 {
+                        seen.pruned.fetch_add(1, Relaxed);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                Ok(())
+            }
+
+            #[test]
+            fn a_reader_holds_exactly_what_has_been_published() {
+                let seen = Seen::default();
+                let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+                    cases: 192,
+                    ..ProptestConfig::default()
+                });
+                let strategy = (1usize..40, prop::collection::vec(op(), 1..60));
+                runner
+                    .run(&strategy, |(max_records, ops)| {
+                        run(max_records, &ops, &seen)
+                    })
+                    .unwrap();
+                let counts = [
+                    ("a push appended to the journal", &seen.appended),
+                    ("a push folded a full journal", &seen.folded_when_full),
+                    (
+                        "a poll read only what was appended",
+                        &seen.followed_an_append,
+                    ),
+                    ("a poll reread after a fold", &seen.reread_after_a_fold),
+                    ("a build without journals took over", &seen.legacy),
+                    ("history was pruned", &seen.pruned),
+                ];
+                for (what, count) in counts {
+                    assert!(count.load(Relaxed) > 0, "generator never reached: {what}");
+                }
+            }
+        }
     }
 }

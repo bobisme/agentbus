@@ -30,6 +30,7 @@ mod discover;
 mod event;
 mod event_log;
 mod hook;
+mod journal;
 mod pi;
 mod publish_lock;
 mod query;
@@ -304,15 +305,14 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
     }
     let mut tails = tail::MultiTail::default();
     let mut streams: BTreeMap<PathBuf, Stream> = BTreeMap::new();
-    let mut completions = completion::Index::load(&opts.completions);
-    let cursor_path = state_dir().join("cursors.json");
-    let mut saved_cursors = cursor::load(&cursor_path);
+    let mut completions = completion::Publisher::open(&opts.completions);
+    let mut cursors = cursor::Store::open(&state_dir().join("cursors.json"));
     // Seed files that predate the checkpoint feature at their current end. If
     // one later wakes up, it is primed through that prefix to rebuild parser
     // state without publishing historical bytes. The recency-limited active
     // set below is still replayed normally to construct the startup snapshot.
     for found in discover::active(Duration::MAX) {
-        if saved_cursors.contains_key(&found.path) {
+        if cursors.contains(&found.path) {
             continue;
         }
         let offset = std::fs::metadata(&found.path)
@@ -325,11 +325,27 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
                 partial: Vec::new(),
             },
         ) {
-            saved_cursors.insert(found.path, saved);
+            cursors.record(found.path, saved);
         }
     }
-    cursor::prune(&mut saved_cursors);
-    let mut cursors_published = String::new();
+    // Start each file from a base this process wrote, with its journal
+    // empty. One rewrite per start, where every later change is an append:
+    // it settles whatever the last run left half done, drops what has gone
+    // stale while nothing was running, and is the moment readers of a file
+    // written by an older build begin to be told of changes as they happen.
+    if opts.publish {
+        if !cursors.fold() {
+            eprintln!("agentbus: cannot write publication cursors");
+        }
+        if !completions.fold(completion::now_epoch()) {
+            eprintln!(
+                "agentbus: cannot publish completion index {}",
+                opts.completions.display()
+            );
+        }
+    }
+    // Registrations, re-read only when the file is not the one last read.
+    let mut registrations = register::Cached::default();
     // The first pass replays history; transitions in it are dated from the
     // records themselves, never from the clock.
     let mut snap = Snapshot {
@@ -377,10 +393,7 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
                 continue;
             }
             if !first {
-                if let Some(saved) = saved_cursors
-                    .get(&f.path)
-                    .filter(|saved| saved.matches(&f.path))
-                {
+                if let Some(saved) = cursors.get(&f.path).filter(|saved| saved.matches(&f.path)) {
                     let mut stream = new_stream(f);
                     prime_stream(&mut stream, saved.tail.offset);
                     tails.restore(&f.path, saved.tail.clone());
@@ -464,9 +477,9 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
 
         snap.expire(opts.result_ttl);
 
-        // Registrations are re-read wholesale each pass, then verified against
-        // the live process. A closed pane drops its mapping the same tick.
-        let mut regs = register::load(&opts.register);
+        // Registrations are taken whole each pass, then verified against the
+        // live process. A closed pane drops its mapping the same tick.
+        let mut regs = registrations.load(&opts.register).clone();
         regs_prev = regs.clone();
         // A registration knows things a report never does — the transcript
         // path above all — but on an unrecognised host it carries no location.
@@ -526,9 +539,8 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
 
         // `first` is the backfill pass: real history, but not news.
         if opts.publish && !batch.is_empty() && !first {
-            if completions.push_events(&batch, completion::now_epoch())
-                && !completions.write_atomic(&opts.completions)
-            {
+            let now = completion::now_epoch();
+            if completions.push_events(&batch, now) && !completions.publish(now) {
                 eprintln!(
                     "agentbus: cannot publish completion index {}",
                     opts.completions.display()
@@ -569,21 +581,34 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
         // A --no-publish observer must not advance the live publishers
         // publication cursor: doing so would make the next restart skip events
         // this process printed but never put on the bus.
+        //
+        // Only the files polled this pass are looked at. A cursor moves when
+        // its file is read, and nothing outside `live` was read, so this is
+        // every cursor that can have changed — found without a stat for each
+        // of the hundreds of transcripts followed since this process started.
         if opts.publish {
-            for (path, checkpoint) in tails.checkpoints() {
-                if !streams.contains_key(&path) {
+            for path in &live {
+                if !streams.contains_key(path) {
                     continue;
                 }
-                if let Some(saved) = cursor::SavedCursor::capture(&path, checkpoint) {
-                    saved_cursors.insert(path, saved);
+                let Some((offset, partial)) = tails.position(path) else {
+                    continue;
+                };
+                let unmoved = cursors.get(path).is_some_and(|saved| {
+                    saved.tail.offset == offset && saved.tail.partial == partial
+                });
+                if unmoved {
+                    continue;
+                }
+                let checkpoint = tail::TailCheckpoint {
+                    offset,
+                    partial: partial.to_vec(),
+                };
+                if let Some(saved) = cursor::SavedCursor::capture(path, checkpoint) {
+                    cursors.record(path.clone(), saved);
                 }
             }
-            cursor::prune(&mut saved_cursors);
-            let cursor_text = cursor::encode(&saved_cursors);
-            if cursor_text != cursors_published && cursor::write_atomic(&cursor_path, &cursor_text)
-            {
-                cursors_published = cursor_text;
-            }
+            let _ = cursors.save();
         }
 
         if !follow {

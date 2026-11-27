@@ -10,7 +10,7 @@
 //! the owner of the completion projection. One of the steps is not merely tedious but
 //! genuinely impossible for the caller to get right: see `WATERMARK` below.
 
-use crate::completion::{Index, Lookup};
+use crate::completion::{Lookup, Reader};
 use crate::query::{self, Filter, Locations, Resolved};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -210,15 +210,19 @@ impl Outcome {
 }
 
 /// The state a session is in right now, straight from the snapshot.
+///
+/// From the snapshot and nothing else. This runs on every poll of every
+/// waiter, and going through `query` joined each session to its registration
+/// first: every registration ever kept parsed, and a process looked up for
+/// each session, to read two strings that were in the snapshot all along.
 fn state_of(loc: &Locations, session: &str) -> Option<(String, String)> {
-    let s = query::by_id(loc).remove(session)?;
-    let g = |k: &str| {
-        s.state
-            .get(k)
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let snap = query::load_snapshot(&loc.snapshot)?;
+    let s = snap
+        .get("sessions")?
+        .as_array()?
+        .iter()
+        .rfind(|s| s.get("session").and_then(Value::as_str) == Some(session))?;
+    let g = |k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     Some((g("state"), g("detail")))
 }
 
@@ -246,7 +250,8 @@ pub fn run(args: &[String], loc: &Locations) -> i32 {
     // a turn that ends during resolution is still caught: resolving reads the
     // snapshot and the register off disk, which is not instant, and a fast turn
     // fits inside it.
-    let entry_generation = Index::load(&loc.completions).generation;
+    let mut completions = Reader::new(&loc.completions);
+    let entry_generation = completions.refresh().generation;
 
     let deadline = Instant::now() + a.timeout;
 
@@ -306,7 +311,7 @@ pub fn run(args: &[String], loc: &Locations) -> i32 {
     // agent that answered and then hit a permission prompt on the *next* thing
     // has still answered the question being waited on.
     if let Some(since) = a.since {
-        match Index::load(&loc.completions).newest_since(&session, since) {
+        match completions.refresh().newest_since(&session, since) {
             Lookup::Found(record) => return finish(done(&session, &record), a.json),
             Lookup::Expired { floor } => {
                 return finish(
@@ -332,7 +337,10 @@ pub fn run(args: &[String], loc: &Locations) -> i32 {
     }
 
     loop {
-        match Index::load(&loc.completions).first_after(&session, entry_generation) {
+        match completions
+            .refresh()
+            .first_after(&session, entry_generation)
+        {
             Lookup::Found(record) => return finish(done(&session, &record), a.json),
             Lookup::Expired { floor } => {
                 return finish(
@@ -390,6 +398,7 @@ fn finish(o: Outcome, as_json: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completion::Index;
     use crate::event::{Event, Kind};
 
     fn fixture(name: &str) -> Locations {
@@ -757,6 +766,64 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(code, BLOCKED);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An observer as it runs now: the base folded once at startup, and each
+    /// turn after that appended to the journal beside it.
+    fn observer(loc: &Locations) -> (crate::completion::Publisher, u64) {
+        let now = crate::event::iso_to_epoch("2026-08-09T12:00:01Z").unwrap();
+        let mut publisher = crate::completion::Publisher::open(&loc.completions);
+        assert!(publisher.fold(now));
+        (publisher, now)
+    }
+
+    fn end_a_turn(publisher: &mut crate::completion::Publisher, now: u64) {
+        let event = Event {
+            ts: "2026-08-09T12:00:00Z".into(),
+            source: "test",
+            session: "s".into(),
+            kind: Kind::TurnEnd {
+                duration_ms: Some(7),
+                result: Some("answer".into()),
+                result_full: Some("full answer".into()),
+            },
+        };
+        assert!(publisher.push_events(&[event], now));
+        assert!(publisher.publish(now));
+    }
+
+    /// The turn a waiter is blocked on reaches it as one appended record. The
+    /// observer does not rewrite the base to publish it.
+    #[test]
+    fn a_turn_that_ends_mid_wait_is_found_in_the_journal() {
+        let loc = fixture("journal-mid-wait");
+        let (mut publisher, now) = observer(&loc);
+        let base = crate::journal::Stamp::of(&loc.completions);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            end_a_turn(&mut publisher, now);
+        });
+        let started = Instant::now();
+        let code = run(&args(&["--session", "s", "--timeout", "30"]), &loc);
+        writer.join().unwrap();
+        assert_eq!(code, OK);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(crate::journal::Stamp::of(&loc.completions), base);
+    }
+
+    /// The watermark counts what is in the journal. Taken from the base
+    /// alone it would sit below a turn that had already ended, and that turn
+    /// would be handed back as the answer to this wait.
+    #[test]
+    fn a_turn_already_in_the_journal_is_not_this_waits_answer() {
+        let loc = fixture("journal-stale");
+        let (mut publisher, now) = observer(&loc);
+        end_a_turn(&mut publisher, now);
+        let code = run(&args(&["--session", "s", "--timeout", "0"]), &loc);
+        assert_eq!(code, TIMEOUT);
+        // Named by --since, it is the answer.
+        let since = (now - 2).to_string();
+        assert_eq!(run(&args(&["--session", "s", "--since", &since]), &loc), OK);
     }
 
     #[test]
