@@ -549,7 +549,8 @@ impl Snapshot {
         if e.source != "hook" || s.source.is_empty() {
             s.source = e.source.to_string();
         }
-        if !e.ts.is_empty() {
+        // A hook report replayed after a transcript may be the older of the two.
+        if !e.ts.is_empty() && (e.source != "hook" || e.ts > s.last_ts) {
             s.last_ts = e.ts.clone();
         }
         match &e.kind {
@@ -654,6 +655,11 @@ impl Snapshot {
                 s.tool_calls = r.tools;
                 s.last_tool = r.last_tool.clone();
                 s.turn_started = r.turn_started;
+                // The agent's own record of when it went idle beats when we
+                // heard about it, which may only be when we restarted.
+                if r.idle_since > 0 && s.state == "idle" {
+                    s.state_since = r.idle_since;
+                }
                 s.work = r.work.clone();
                 let mut subs = BTreeMap::new();
                 let mut pending = std::mem::take(&mut s.pending_work);
@@ -935,6 +941,27 @@ pub const SNAPSHOT_VERSION: u64 = 2;
 /// distinct timestamps compare equal. Dates before 1970 are also `None`.
 ///
 /// Proved by the Kani harnesses at the bottom of this file (`just kani`).
+pub fn epoch_to_iso(secs: u64) -> String {
+    // Days to civil date, with years starting in March so that a leap day is
+    // the last day of its year.
+    let z = secs / 86_400 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let t = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        t / 3_600,
+        t % 3_600 / 60,
+        t % 60
+    )
+}
+
 pub fn iso_to_epoch(ts: &str) -> Option<u64> {
     let b = ts.as_bytes();
     if b.len() < 19
@@ -1029,6 +1056,14 @@ mod tests {
         assert_eq!(iso_to_epoch("2000-03-01T00:00:00Z"), Some(951868800));
         // Leap day, the case the month-shifting exists for.
         assert_eq!(iso_to_epoch("2024-02-29T12:00:00Z"), Some(1709208000));
+    }
+
+    #[test]
+    fn epochs_survive_the_round_trip() {
+        for t in [0, 951_868_800, 1_709_208_000, 1_785_457_572, 1_798_761_599] {
+            assert_eq!(iso_to_epoch(&super::epoch_to_iso(t)), Some(t));
+        }
+        assert_eq!(super::epoch_to_iso(951_868_800), "2000-03-01T00:00:00Z");
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub struct Summary {
     pub tools: u64,
     pub last_tool: String,
     pub turn_started: u64,
+    /// When the whole family last went idle; zero when it is not or unknown.
+    pub idle_since: u64,
     pub work: Option<Work>,
     pub subagents: Vec<(String, SubState)>,
 }
@@ -112,6 +114,7 @@ pub fn summary(r: &Value) -> Summary {
         tools: n(r, "tools"),
         last_tool: one_line(&s(r, "last_tool"), 40),
         turn_started: n(r, "turn_started"),
+        idle_since: n(r, "idle_since"),
         work: r.get("work").and_then(work),
         subagents: r
             .get("subagents")
@@ -244,6 +247,30 @@ mod tests {
         let j = snap.to_json();
         assert_eq!(j["sessions"][0]["tokens"]["context_limit"], json!(432000));
         assert_eq!(j["sessions"][0]["subagents"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn opencodes_own_idle_time_beats_when_we_heard() {
+        let mut snap = Snapshot::default();
+        let state = |snap: &mut Snapshot, st: &str| {
+            snap.apply(&Event {
+                ts: "2026-12-21T00:00:00Z".into(),
+                source: "hook",
+                session: "pane:zellij/main/7".into(),
+                kind: Kind::Reported {
+                    state: st.into(),
+                    detail: String::new(),
+                },
+            })
+        };
+        state(&mut snap, "idle");
+        apply(&mut snap, json!({"title": "x", "idle_since": 1000}));
+        assert_eq!(snap.sessions["pane:zellij/main/7"].state_since, 1000);
+        // A summary that lags behind a new turn must not backdate it.
+        state(&mut snap, "working");
+        let working = snap.sessions["pane:zellij/main/7"].state_since;
+        apply(&mut snap, json!({"title": "x", "idle_since": 1000}));
+        assert_eq!(snap.sessions["pane:zellij/main/7"].state_since, working);
     }
 
     #[test]

@@ -215,7 +215,15 @@ fn enqueue(spool: &Path, channel: &str, payload: Value) -> bool {
     std::fs::rename(tmp, ready).is_ok()
 }
 
-fn publish(spool: &Path, channel: &str, legacy: &Path, payload: Value) {
+fn publish(spool: &Path, channel: &str, legacy: &Path, mut payload: Value) {
+    // When it was said. The journal is replayed on every restart, and an
+    // undated report would make each state look as old as the restart.
+    if let Some(o) = payload.as_object_mut() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        o.insert("at".into(), json!(now.as_secs()));
+    }
     if !enqueue(spool, channel, payload.clone()) {
         append_legacy(legacy, &payload.to_string());
     }

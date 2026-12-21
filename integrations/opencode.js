@@ -162,6 +162,9 @@ function summarize(data, location, rootID, wanted, messages) {
   const turn = turnOf(session.message?.list?.(rootID) ?? [], dir);
   const now = Date.now();
   const children = [];
+  // The family is idle from when its last member stopped.
+  let idle = session.status(rootID) !== "running";
+  let idleAt = info.time?.idle ?? 0;
   for (const id of session.family(rootID) ?? []) {
     if (id === rootID) continue;
     const c = session.get(id);
@@ -170,6 +173,8 @@ function summarize(data, location, rootID, wanted, messages) {
       continue;
     }
     const running = session.status(id) === "running";
+    if (running) idle = false;
+    idleAt = Math.max(idleAt, c.time?.idle ?? 0);
     const changed = c.time?.updated ?? c.time?.created ?? 0;
     if (!running && now - changed > CHILD_RECENT_MS) continue;
     messages.set(id, running);
@@ -208,6 +213,7 @@ function summarize(data, location, rootID, wanted, messages) {
     tools: turn.tools,
     last_tool: turn.last_tool,
     turn_started: turn.turn_started,
+    idle_since: idle ? secs(idleAt) : 0,
     work: turn.work,
     subagents: children.slice(0, MAX_CHILDREN).map(({ changed, ...c }) => c),
   };

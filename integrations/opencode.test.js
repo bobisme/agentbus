@@ -211,6 +211,23 @@ test("an answer from before a follow-up is not the result", async () => {
   stop();
 });
 
+test("an idle family dates from when its last member stopped", async () => {
+  const f = fixture();
+  const summary = async () => {
+    sent.length = 0;
+    const stop = start(f);
+    effects.forEach((e) => e());
+    await flush();
+    stop();
+    return JSON.parse(sent.find((x) => x.args[1] === "opencode").stdin);
+  };
+  f.data.session.get("root").time.idle = 5_000_000;
+  f.data.session.get("kid").time.idle = 9_000_000;
+  expect((await summary()).idle_since).toBe(0);
+  f.data.session.status = () => "idle";
+  expect((await summary()).idle_since).toBe(9000);
+});
+
 test("a running subagent has no result yet", async () => {
   const f = fixture();
   f.data.session.message.list("kid").push({

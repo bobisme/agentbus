@@ -834,9 +834,15 @@ fn inbox_events(v: &serde_json::Value, panes: &mut BTreeMap<String, register::Pa
             },
         );
     }
+    // Records written before reports were dated carry no `at`.
+    let ts = v
+        .get("at")
+        .and_then(|x| x.as_u64())
+        .map(event::epoch_to_iso)
+        .unwrap_or_default();
     let mk = |kind: Kind| {
         vec![Event {
-            ts: String::new(),
+            ts: ts.clone(),
             source: "hook",
             session: session.clone(),
             kind,
@@ -900,7 +906,7 @@ fn inbox_events(v: &serde_json::Value, panes: &mut BTreeMap<String, register::Pa
             // model, and both arrive on every hook payload for free.
             let mut out = identity_event(&session, &g("cwd"), &g("model"));
             out.push(Event {
-                ts: String::new(),
+                ts: ts.clone(),
                 source: "hook",
                 session,
                 kind: Kind::TurnEnd {
