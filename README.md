@@ -181,7 +181,27 @@ that as "no edits, no failures".
 |---|---|---|
 | Claude Code | `tool_result.is_error` | `toolUseResult.structuredPatch`, or `type: "create"` line count |
 | Codex | `item_completed` `CommandExecution` / `FileChange` status | `FileChange.changes[*].unified_diff` |
-| OpenCode, pi, agy | not yet | not yet |
+| OpenCode | tool part `state.status` (`completed` / `error`), via the TUI plugin | `edit` metadata `files[*].additions/deletions`; `write` names its path only (counts `null`) |
+| pi, agy | not yet | not yet |
+
+`tokens.context_limit` also appears for OpenCode, from the window OpenCode's
+own model list states (`limit.context`).
+
+#### OpenCode
+
+OpenCode keeps its sessions behind a password-protected service, so agentbus
+reads none of it directly. The TUI plugin, already connected and in the pane,
+sends two reports: `hook state` at once on every change, and `hook opencode` —
+a summary of the session family on screen, debounced to at most one every 1.5
+seconds and sent only when it differs. The summary carries the session title,
+model and variant, output tokens (including reasoning), context occupancy and
+window, this turn's tool outcomes and edits, and child sessions (OpenCode's
+subagents: running ones, plus those finished in the last 30 minutes, at most
+12). It is trimmed to fit the 4 KB atomic limit, dropping files first and
+children second, and replaces the pane's previous summary outright, because a
+TUI can switch sessions at any time. The turn is everything after the last
+user message in view; when none is loaded, `work` is omitted as unknown.
+Child sessions report identity and state only, not their own tool outcomes.
 
 ### Turn boundaries
 

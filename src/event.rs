@@ -80,6 +80,10 @@ pub enum Kind {
         /// count into a confident, wrong percentage.
         limit: Option<u64>,
     },
+    /// A whole description of the session as its agent reports it now,
+    /// replacing what was held (OpenCode, whose plugin reports a summary
+    /// rather than a stream). Boxed: it is far larger than any other kind.
+    Summary(Box<crate::opencode::Summary>),
     /// A tool call finished, as the agent's own record of the result says.
     ///
     /// `child` names the subagent whose call it was, so its work is counted
@@ -231,6 +235,18 @@ impl Event {
                 o.insert("context".into(), json!(context));
                 if let Some(l) = limit {
                     o.insert("context_limit".into(), json!(l));
+                }
+            }
+            Kind::Summary(r) => {
+                // Counts only: the log is for following what happened, and the
+                // snapshot already carries the detail.
+                o.insert("kind".into(), json!("summary"));
+                o.insert("model".into(), json!(r.model));
+                o.insert("subagents".into(), json!(r.subagents.len()));
+                if let Some(w) = &r.work {
+                    o.insert("ok".into(), json!(w.ok));
+                    o.insert("failed".into(), json!(w.failed));
+                    o.insert("files".into(), json!(w.files.len()));
                 }
             }
             Kind::Outcome {
@@ -600,6 +616,37 @@ impl Snapshot {
                 if *context > 0 {
                     s.context = *context;
                 }
+            }
+            Kind::Summary(r) => {
+                // Replace, never merge: the pane may now show another session.
+                // A title from the agent itself outranks anything inferred.
+                s.title = r.title.clone();
+                s.title_rank = 3;
+                s.cwd = r.cwd.clone();
+                s.model = r.model.clone();
+                s.effort = r.effort.clone();
+                s.tokens_out = r.output;
+                s.context = r.context;
+                s.context_limit = r.limit.unwrap_or(0);
+                s.tool_calls = r.tools;
+                s.last_tool = r.last_tool.clone();
+                s.turn_started = r.turn_started;
+                s.work = r.work.clone();
+                let mut subs = BTreeMap::new();
+                for (id, sub) in &r.subagents {
+                    let mut sub = sub.clone();
+                    if sub.state == "done" {
+                        // Keep the first time it was seen finished, so a
+                        // report repeated every second still lets it expire.
+                        sub.done_since = s
+                            .subagents
+                            .get(id)
+                            .and_then(|old| old.done_since)
+                            .or(Some(SystemTime::now()));
+                    }
+                    subs.insert(id.clone(), sub);
+                }
+                s.subagents = subs;
             }
             Kind::Outcome {
                 child,

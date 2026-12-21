@@ -31,6 +31,7 @@ mod event;
 mod event_log;
 mod hook;
 mod journal;
+mod opencode;
 mod pi;
 mod publish_lock;
 mod query;
@@ -858,6 +859,10 @@ fn inbox_events(v: &serde_json::Value, panes: &mut BTreeMap<String, register::Pa
                 tool: None,
             })
         }
+        "opencode" => match v.get("report") {
+            Some(r) => mk(opencode::kind(r)),
+            None => Vec::new(),
+        },
         "state" => {
             let st = g("state");
             let detail = g("detail");
