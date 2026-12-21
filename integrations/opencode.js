@@ -129,6 +129,27 @@ function turnOf(messages, dir, maxFiles = MAX_FILES) {
   return { context, tools, last_tool: last, turn_started: userAt, work };
 }
 
+// A finished subagent's answer: its last assistant text, on one line, marked
+// when the session did not succeed. Model output only, never a prompt.
+function resultOf(info, messages) {
+  const sorted = [...messages].sort((a, b) => (b.time?.created ?? 0) - (a.time?.created ?? 0));
+  let text = "";
+  for (const m of sorted) {
+    // An answer from before its latest instructions is not its answer now.
+    if (m.type === "user") break;
+    if (m.type !== "assistant") continue;
+    text = (m.content ?? [])
+      .filter((p) => p?.type === "text" && typeof p.text === "string")
+      .map((p) => p.text)
+      .join(" ");
+    if (text.trim()) break;
+  }
+  text = cut(text.replace(/\s+/g, " "), 160);
+  const outcome = info.outcome;
+  if (outcome && outcome !== "succeeded") return text ? `${outcome}: ${text}` : outcome;
+  return text;
+}
+
 function summarize(data, location, rootID, wanted, messages) {
   const session = data.session;
   const info = rootID ? session.get(rootID) : undefined;
@@ -163,8 +184,11 @@ function summarize(data, location, rootID, wanted, messages) {
       state: running ? "working" : "done",
       model: c.model?.id ?? "",
       effort: effortOf(c.model),
-      started: secs(c.time?.created),
+      // From its current instructions: a subagent given a follow-up days
+      // later has been at this for minutes, not days.
+      started: turn?.turn_started || secs(c.time?.created),
       ...(turn && { tools: turn.tools, last_tool: turn.last_tool }),
+      ...(!running && own.length && { result: resultOf(c, own) }),
       ...(turn?.work && { work: turn.work }),
       changed,
     });
@@ -194,7 +218,9 @@ function summarize(data, location, rootID, wanted, messages) {
 function split(report) {
   const own = [];
   for (const c of report.subagents ?? []) {
-    if (c.tools !== undefined) own.push({ id: c.id, tools: c.tools, last_tool: c.last_tool, work: c.work ?? null });
+    if (c.tools !== undefined || c.result)
+      own.push({ id: c.id, tools: c.tools ?? 0, last_tool: c.last_tool ?? "", work: c.work ?? null, result: c.result ?? "" });
+    delete c.result;
     delete c.tools;
     delete c.last_tool;
     delete c.work;
@@ -264,7 +290,7 @@ export default Plugin.define({
           run(["hook", "opencode"], text);
         }
         for (const r of own) {
-          if (r.work === null) continue;
+          if (r.work === null && !r.result) continue;
           const t = fit(r);
           if (t === undefined || t === lastChild.get(r.id)) continue;
           lastChild.set(r.id, t);

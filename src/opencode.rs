@@ -157,11 +157,17 @@ pub fn child_kind(r: &Value) -> Option<Kind> {
     if id.is_empty() {
         return None;
     }
+    let w = r.get("work").and_then(work).map(Box::new);
+    let result = one_line(&s(r, "result"), 160);
+    if w.is_none() && result.is_empty() {
+        return None;
+    }
     Some(Kind::SubWork {
         id,
         tools: n(r, "tools"),
         last_tool: one_line(&s(r, "last_tool"), 40),
-        work: Box::new(r.get("work").and_then(work)?),
+        result,
+        work: w,
     })
 }
 
@@ -311,6 +317,38 @@ mod tests {
         let kid = &snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"];
         assert_eq!(kid.work.as_ref().unwrap().ok, 2);
         assert!(snap.sessions["pane:zellij/main/7"].pending_work.is_empty());
+    }
+
+    #[test]
+    fn a_finished_subagents_result_is_kept() {
+        let mut snap = Snapshot::default();
+        apply(&mut snap, report());
+        child(
+            &mut snap,
+            json!({"id": "ses_kid2", "result": "Found 3 callers\nin two files", "work": null}),
+        );
+        apply(&mut snap, report());
+        let kid = &snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"];
+        assert_eq!(kid.result, "Found 3 callers in two files");
+        assert!(
+            kid.work.is_none(),
+            "a result alone says nothing about the calls"
+        );
+        let j = snap.to_json();
+        let subs = j["sessions"][0]["subagents"].as_array().unwrap();
+        assert!(subs
+            .iter()
+            .any(|x| x["result"] == "Found 3 callers in two files"));
+        // A follow-up turn with no answer yet clears the old one.
+        child(
+            &mut snap,
+            json!({"id": "ses_kid2", "work": {"ok": 1}, "result": ""}),
+        );
+        apply(&mut snap, report());
+        assert_eq!(
+            snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"].result,
+            ""
+        );
     }
 
     #[test]

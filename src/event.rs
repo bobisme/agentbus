@@ -90,7 +90,10 @@ pub enum Kind {
         id: String,
         tools: u64,
         last_tool: String,
-        work: Box<Work>,
+        /// Its final answer, once it has one; empty until then.
+        result: String,
+        /// `None` when the report carried a result but no countable turn.
+        work: Option<Box<Work>>,
     },
     /// A tool call finished, as the agent's own record of the result says.
     ///
@@ -248,9 +251,11 @@ impl Event {
             Kind::SubWork { id, work, .. } => {
                 o.insert("kind".into(), json!("subagent_work"));
                 o.insert("id".into(), json!(id));
-                o.insert("ok".into(), json!(work.ok));
-                o.insert("failed".into(), json!(work.failed));
-                o.insert("files".into(), json!(work.files.len()));
+                if let Some(w) = work {
+                    o.insert("ok".into(), json!(w.ok));
+                    o.insert("failed".into(), json!(w.failed));
+                    o.insert("files".into(), json!(w.files.len()));
+                }
             }
             Kind::Summary(r) => {
                 // Counts only: the log is for following what happened, and the
@@ -507,7 +512,7 @@ pub struct SessionState {
     pub work: Option<Work>,
     /// Subagent work reported before the summary that lists the subagent.
     /// Applied, and emptied, by the next summary.
-    pub pending_work: BTreeMap<String, Work>,
+    pub pending_work: BTreeMap<String, SubState>,
     pub last_ts: String,
     /// Where this session lives, from the register. Absent until a hook has
     /// reported it, or once the reporting process is gone.
@@ -656,16 +661,29 @@ impl Snapshot {
                     let mut sub = sub.clone();
                     // A subagent's work arrives in its own report; a summary
                     // that does not carry it keeps the last one received.
-                    if sub.work.is_none() {
-                        let old = s.subagents.get(id);
-                        sub.work = pending
-                            .remove(id)
-                            .or_else(|| old.and_then(|o| o.work.clone()));
+                    let old = s.subagents.get(id);
+                    if let Some(p) = pending.remove(id) {
+                        if sub.work.is_none() {
+                            sub.work = p.work;
+                        }
                         if sub.tools == 0 {
-                            if let Some(o) = old {
-                                sub.tools = o.tools;
-                                sub.last_tool = o.last_tool.clone();
-                            }
+                            sub.tools = p.tools;
+                            sub.last_tool = p.last_tool;
+                        }
+                        if sub.result.is_empty() {
+                            sub.result = p.result;
+                        }
+                    }
+                    if let Some(o) = old {
+                        if sub.work.is_none() {
+                            sub.work = o.work.clone();
+                        }
+                        if sub.tools == 0 {
+                            sub.tools = o.tools;
+                            sub.last_tool = o.last_tool.clone();
+                        }
+                        if sub.result.is_empty() {
+                            sub.result = o.result.clone();
                         }
                     }
                     if sub.state == "done" {
@@ -685,21 +703,36 @@ impl Snapshot {
                 id,
                 tools,
                 last_tool,
+                result,
                 work,
-            } => match s.subagents.get_mut(id) {
-                Some(sub) => {
-                    sub.work = Some((**work).clone());
-                    sub.tools = *tools;
-                    sub.last_tool = last_tool.clone();
-                }
-                // Not listed yet: hold it for the summary that lists it,
-                // rather than show a subagent with no name.
-                None => {
-                    if s.pending_work.len() < 64 {
-                        s.pending_work.insert(id.clone(), (**work).clone());
+            } => {
+                let own = SubState {
+                    tools: *tools,
+                    last_tool: last_tool.clone(),
+                    result: result.clone(),
+                    work: work.as_deref().cloned(),
+                    ..Default::default()
+                };
+                match s.subagents.get_mut(id) {
+                    Some(sub) => {
+                        if own.work.is_some() {
+                            sub.work = own.work;
+                            sub.tools = own.tools;
+                            sub.last_tool = own.last_tool;
+                        }
+                        // Its own report is current, so an empty result
+                        // clears an answer a follow-up made stale.
+                        sub.result = own.result;
+                    }
+                    // Not listed yet: hold it for the summary that lists it,
+                    // rather than show a subagent with no name.
+                    None => {
+                        if s.pending_work.len() < 64 {
+                            s.pending_work.insert(id.clone(), own);
+                        }
                     }
                 }
-            },
+            }
             Kind::Outcome {
                 child,
                 id,

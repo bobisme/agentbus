@@ -120,6 +120,8 @@ test("reports state at once and a summary after the debounce", async () => {
   expect(summary.stdin).not.toContain("secret");
   // The running child, not the long-finished one or the one not yet loaded.
   expect(r.subagents.map((c) => [c.id, c.state, c.agent_type, c.effort])).toEqual([["kid", "working", "general", ""]]);
+  // Started when given its current instructions, not when its session was made.
+  expect(r.subagents[0].started).toBe(Math.floor(f.data.session.message.list("kid")[0].time.created / 1000));
   // Its own calls, from its own session, in a report of its own, and not
   // also in the parent's.
   expect(r.subagents[0].work).toBeUndefined();
@@ -172,6 +174,53 @@ test("a huge turn is trimmed to fit, and says so", async () => {
   expect(c.stdin.length).toBeLessThanOrEqual(3300);
   expect(r.work.files_truncated).toBe(true);
   expect(r.work.files.length).toBeGreaterThan(0);
+  stop();
+});
+
+test("a finished subagent reports its last answer, and how it ended", async () => {
+  const f = fixture();
+  f.data.session.status = (id) => (id === "root" ? "running" : "idle");
+  f.data.session.get("kid").outcome = "interrupted";
+  f.data.session.message.list("kid").push({
+    type: "assistant", time: { created: Date.now() - 1000 },
+    content: [{ type: "text", text: "Parser ported;\n  two tests\tstill fail." }],
+  });
+  const stop = start(f);
+  effects.forEach((e) => e());
+  await flush();
+  const r = JSON.parse(sent.find((x) => x.args[1] === "opencode").stdin);
+  expect(r.subagents[0].state).toBe("done");
+  expect(r.subagents[0].result).toBeUndefined();
+  const kid = JSON.parse(sent.find((x) => x.args[1] === "opencode-child").stdin);
+  expect(kid.result).toBe("interrupted: Parser ported; two tests still fail.");
+  stop();
+});
+
+test("an answer from before a follow-up is not the result", async () => {
+  const f = fixture();
+  f.data.session.status = (id) => (id === "root" ? "running" : "idle");
+  const list = f.data.session.message.list("kid");
+  list.push({ type: "assistant", time: { created: Date.now() - 3000 }, content: [{ type: "text", text: "old answer" }] });
+  list.push({ type: "user", time: { created: Date.now() - 2000 } });
+  list.push({ type: "assistant", time: { created: Date.now() - 1000 }, content: [{ type: "tool", name: "shell", state: { status: "completed" } }] });
+  const stop = start(f);
+  effects.forEach((e) => e());
+  await flush();
+  const kid = JSON.parse(sent.find((x) => x.args[1] === "opencode-child").stdin);
+  expect(kid.result).toBe("");
+  stop();
+});
+
+test("a running subagent has no result yet", async () => {
+  const f = fixture();
+  f.data.session.message.list("kid").push({
+    type: "assistant", time: { created: Date.now() - 1000 }, content: [{ type: "text", text: "halfway" }],
+  });
+  const stop = start(f);
+  effects.forEach((e) => e());
+  await flush();
+  const kid = JSON.parse(sent.find((x) => x.args[1] === "opencode-child").stdin);
+  expect(kid.result).toBe("");
   stop();
 });
 
