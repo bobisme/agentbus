@@ -47,7 +47,7 @@ monitoring hook must never be able to wedge an agent.
 | Claude Code, Codex | SessionStart, UserPromptSubmit | `hook register` |
 | Claude Code, Codex | SubagentStart / SubagentStop | `hook subagent start` / `stop` |
 | Claude Code, Codex | PermissionRequest | `hook state blocked permission` |
-| OpenCode | (plugin) | `integrations/opencode.js`, installed by `just sync-opencode` |
+| OpenCode 2 | (TUI plugin) | `just sync-opencode` installs `integrations/opencode.js` as `plugins/agentbus/tui.js` in the OpenCode config directory |
 | agy | PreInvocation, Stop | `integrations/agy-hooks.json`, installed by `just sync-agy [dir]` |
 | pi | (extension) | `integrations/pi.ts`, installed by `just sync-pi` |
 
@@ -79,6 +79,14 @@ observer uses that report only to close a turn whose last record is an `error`.
 It also reports `blocked` while an extension dialog waits for the user. Without
 the extension, pi sessions are still observed, but they have no pid or pane,
 and a turn that fails for good reads as `working` until the next prompt.
+
+Transcripts are found by walking those directories, but not all of them on
+every pass. A directory is read again when its modification time changes. A
+transcript modified in the last day is checked on every pass (300 ms by
+default), and an older one every five seconds. A new session, or one resumed
+within a day, is therefore followed from the next pass. A session resumed after
+a longer silence is followed at once if its agent's hook registers it, since
+the registration names the transcript, and otherwise up to five seconds late.
 
 Hooks are an *identity bridge*, not a data source. Transcripts say everything
 about a session except where it is: nothing on disk records which pane an agent

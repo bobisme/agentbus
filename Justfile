@@ -24,14 +24,13 @@ service: install
     systemctl --user enable --now agentbus.service
     systemctl --user status agentbus.service --no-pager | head -5
 
-# OpenCode loads plugins only from its own config dir, so the copy here is the
-# source and this is the only thing that keeps the two from drifting.
+opencode_config := env("XDG_CONFIG_HOME", env("HOME") / ".config") / "opencode"
 
 # Install the OpenCode reporter.
 sync-opencode:
-    @mkdir -p ~/.config/opencode/plugin
-    cp integrations/opencode.js ~/.config/opencode/plugin/agentbus.js
-    @echo "synced into ~/.config/opencode/plugin/agentbus.js"
+    install -Dm644 integrations/opencode.js "{{ opencode_config }}/plugins/agentbus/tui.js"
+    @legacy="{{ opencode_config }}/plugin/agentbus.js"; \
+      if [ -f "$legacy" ]; then mv --backup=numbered "$legacy" "$legacy.v1"; fi
 
 agy_hooks := env("HOME") / ".gemini/config/hooks.json"
 

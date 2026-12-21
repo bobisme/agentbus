@@ -110,15 +110,15 @@ impl MultiTail {
         );
     }
 
-    /// Forget cursors whose source file has actually disappeared.
+    /// Forget the cursor of a file that has actually disappeared.
     ///
-    /// A file merely aging outside the discovery window is still a known
-    /// transcript: if it becomes active again, its old cursor is the only
-    /// thing separating new bytes from a replay of the whole conversation.
-    /// Missing files cannot reactivate under the same path without being a new
-    /// file, so they are the only safe cursors to discard here.
-    pub fn drop_missing(&mut self) {
-        self.cursors.retain(|p, _| p.exists());
+    /// Only ever for that. A file merely aging outside the discovery window
+    /// is still a known transcript: if it becomes active again, its old cursor
+    /// is the only thing separating new bytes from a replay of the whole
+    /// conversation. A missing file cannot reactivate under the same path
+    /// without being a new file, so its cursor is the one safe to discard.
+    pub fn forget(&mut self, path: &Path) {
+        self.cursors.remove(path);
     }
 
     /// Read everything appended since the last poll, as complete lines.
@@ -199,7 +199,6 @@ mod tests {
 
         // Discovery omitted the transcript for a while. Keeping the cursor is
         // what makes the later append news rather than a full replay.
-        tails.drop_missing();
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -217,7 +216,7 @@ mod tests {
         tails.track(&path, true);
         assert_eq!(tails.poll(&path), vec!["old"]);
         std::fs::remove_file(&path).unwrap();
-        tails.drop_missing();
+        tails.forget(&path);
 
         std::fs::write(&path, "replacement\n").unwrap();
         tails.track(&path, true);
@@ -372,18 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn is_tracked_follows_track_and_drop_missing() {
+    fn is_tracked_follows_track_and_forget() {
         let path = temp_file("tracked");
         let other = path.with_file_name("other.jsonl");
         std::fs::write(&path, "a\n").unwrap();
+        std::fs::write(&other, "b\n").unwrap();
         let mut tails = MultiTail::default();
         assert!(!tails.is_tracked(&path));
         tails.track(&path, false);
         assert!(tails.is_tracked(&path));
         assert!(!tails.is_tracked(&other));
-        std::fs::remove_file(&path).unwrap();
-        tails.drop_missing();
+        tails.track(&other, false);
+        // Forgetting one leaves the other, and forgetting it twice is nothing.
+        tails.forget(&path);
+        tails.forget(&path);
         assert!(!tails.is_tracked(&path));
+        assert!(tails.is_tracked(&other));
     }
 
     #[test]

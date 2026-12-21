@@ -311,7 +311,8 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
     // one later wakes up, it is primed through that prefix to rebuild parser
     // state without publishing historical bytes. The recency-limited active
     // set below is still replayed normally to construct the startup snapshot.
-    for found in discover::active(Duration::MAX) {
+    let mut scanner = discover::Scanner::default();
+    for found in scanner.scan(Duration::MAX).active {
         if cursors.contains(&found.path) {
             continue;
         }
@@ -344,8 +345,12 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
             );
         }
     }
-    // Registrations, re-read only when the file is not the one last read.
+    // Registrations and the inbox, kept up with as they are appended to
+    // rather than read again, and what draining the spool into them has to
+    // remember to do it once.
     let mut registrations = register::Cached::default();
+    let mut inbox = hook::Inbox::default();
+    let mut drain = hook::Drain::default();
     // The first pass replays history; transitions in it are dated from the
     // records themselves, never from the clock.
     let mut snap = Snapshot {
@@ -354,9 +359,7 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
     };
     // Pane bindings reported through the inbox by agents with no transcript.
     let mut inbox_panes: BTreeMap<String, register::Pane> = BTreeMap::new();
-    // Registrations from the previous pass, so the sidecar lookup knows each
-    // session's transcript, plus bounded attempt counts per subagent.
-    let mut regs_prev: BTreeMap<String, register::Pane> = BTreeMap::new();
+    // Bounded attempt counts per subagent, for the sidecar lookup.
     let mut meta_tries: BTreeMap<String, u32> = BTreeMap::new();
     let stdout = std::io::stdout();
 
@@ -373,8 +376,16 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
     let mut last_target = PathBuf::new();
 
     loop {
-        let drained_hooks =
-            opts.publish && hook::drain_to_journals(&opts.spool, &opts.register, &opts.inbox);
+        let drained = match opts.publish {
+            true => drain.run(&opts.spool, &opts.register, &opts.inbox),
+            false => hook::Drained::default(),
+        };
+        // A session that has just registered is about to write. If its
+        // transcript has been idle for days, this is what gets it looked at
+        // now rather than when its turn comes round.
+        for transcript in &drained.transcripts {
+            scanner.wake(transcript);
+        }
         let pruned_spool = if opts.publish {
             hook::prune_spool(&opts.spool, completion::now_epoch())
         } else {
@@ -385,7 +396,23 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
         }
         // Rediscovery each tick is what makes new sessions appear without
         // restarting; the recency filter keeps it to a handful of files.
-        let found = discover::active(opts.within);
+        let discover::Pass {
+            active: found,
+            gone,
+        } = scanner.scan(opts.within);
+        // Inactivity controls polling, not cursor ownership. Dropping a cursor
+        // for a transcript that had merely gone quiet made it replay from byte
+        // zero, and republish its entire history, when it became active
+        // again. The lightweight cursor and normalizer state are kept until
+        // the file itself disappears. A file that comes back under the same
+        // name is then a new one, and is read from its start.
+        for path in &gone {
+            tails.forget(path);
+            streams.remove(path);
+        }
+        if !opts.inbox.exists() {
+            tails.forget(&opts.inbox);
+        }
         let mut live: Vec<PathBuf> = Vec::new();
         for f in &found {
             live.push(f.path.clone());
@@ -405,12 +432,6 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
             streams.insert(f.path.clone(), new_stream(f));
         }
         live.push(opts.inbox.clone());
-        // Inactivity controls polling, not cursor ownership. Dropping a cursor
-        // here made a transcript that became active again replay from byte zero
-        // and republish its entire history. Keep the lightweight cursor and
-        // normalizer state until the source file genuinely disappears.
-        tails.drop_missing();
-        streams.retain(|p, _| p.exists());
 
         // The inbox is tailed like a transcript: agents that cannot be read off
         // disk publish here, and so do reports no transcript carries.
@@ -458,11 +479,11 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
         // Hooks no longer write these journals directly, so the observer can
         // compact them after consuming the current inbox cursor without racing
         // an already-open append descriptor.
-        if opts.publish && (first || drained_hooks) {
-            if hook::compact_inbox(&opts.inbox, completion::now_epoch()) {
+        if opts.publish && (first || drained.any) {
+            if inbox.compact(&opts.inbox, completion::now_epoch()) {
                 tails.reset_to_end(&opts.inbox);
             }
-            let _ = register::compact(&opts.register, 10_000);
+            let _ = registrations.compact(&opts.register, 10_000);
         }
 
         for e in &batch {
@@ -473,37 +494,21 @@ fn run(opts: &Opts, follow: bool, print_snapshot: bool) -> i32 {
         // SubagentStart payload carries no agent_type or description, and the
         // subagent's own transcript may already have aged out of the window.
         // The sidecar beside the parent's transcript always has both.
-        name_subagents(&mut snap, &regs_prev, &mut meta_tries);
+        // The registrations as last read are enough: what the lookup wants
+        // from one is its session's transcript, which does not change.
+        name_subagents(&mut snap, registrations.held(), &mut meta_tries);
 
         snap.expire(opts.result_ttl);
 
-        // Registrations are taken whole each pass, then verified against the
+        // Registrations are read afresh each pass, then verified against the
         // live process. A closed pane drops its mapping the same tick.
-        let mut regs = registrations.load(&opts.register).clone();
-        regs_prev = regs.clone();
-        // A registration knows things a report never does — the transcript
-        // path above all — but on an unrecognised host it carries no location.
-        // Where that is so, a report that does know one fills it in rather than
-        // being turned away by an entry that has nothing to say about panes.
-        for (k, v) in &inbox_panes {
-            match regs.get_mut(k) {
-                Some(existing) if existing.pane.is_empty() && !v.pane.is_empty() => {
-                    existing.mux = v.mux.clone();
-                    existing.mux_session = v.mux_session.clone();
-                    existing.pane = v.pane.clone();
-                }
-                Some(_) => {}
-                None => {
-                    regs.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        let regs = registrations.load(&opts.register);
         for (session, st) in snap.sessions.iter_mut() {
-            match regs.get(session) {
-                Some(p) if register::still_true(p) => {
-                    st.mux = p.mux.clone();
-                    st.mux_session = p.mux_session.clone();
-                    st.pane = p.pane.clone();
+            match located(regs.get(session), inbox_panes.get(session)) {
+                Some((process, place)) if register::still_true(process) => {
+                    st.mux = place.mux.clone();
+                    st.mux_session = place.mux_session.clone();
+                    st.pane = place.pane.clone();
                 }
                 _ => {
                     st.mux.clear();
@@ -922,6 +927,31 @@ fn identity_event(session: &str, cwd: &str, model: &str) -> Vec<Event> {
     }]
 }
 
+/// Where a session is, from what was registered for it and what was reported
+/// of it: the record whose process vouches for the binding, and the record
+/// that says which pane.
+///
+/// A registration knows things a report never does — the transcript path
+/// above all — but on an unrecognised host it carries no location. Where that
+/// is so, a report that does know one fills it in rather than being turned
+/// away by an entry that has nothing to say about panes. A session nobody
+/// registered has only its report to go on.
+fn located<'a>(
+    registered: Option<&'a register::Pane>,
+    reported: Option<&'a register::Pane>,
+) -> Option<(&'a register::Pane, &'a register::Pane)> {
+    match (registered, reported) {
+        (Some(registered), Some(reported))
+            if registered.pane.is_empty() && !reported.pane.is_empty() =>
+        {
+            Some((registered, reported))
+        }
+        (Some(registered), _) => Some((registered, registered)),
+        (None, Some(reported)) => Some((reported, reported)),
+        (None, None) => None,
+    }
+}
+
 /// How many passes to keep looking for a subagent's sidecar before giving up.
 /// Claude writes it about a second after the start hook fires, so it must be
 /// retried — but a subagent that never gets one must not be stat'd forever.
@@ -983,6 +1013,73 @@ fn name_subagents(
         for id in drop_ids {
             st.subagents.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    fn pane(pane: &str, pid: u64) -> register::Pane {
+        register::Pane {
+            mux: if pane.is_empty() { "" } else { "zellij" }.into(),
+            pane: pane.into(),
+            pid,
+            ..Default::default()
+        }
+    }
+
+    /// (pid of the record that vouches, pane of the record that locates)
+    fn answer(
+        registered: Option<&register::Pane>,
+        reported: Option<&register::Pane>,
+    ) -> Option<(u64, String)> {
+        located(registered, reported).map(|(process, place)| (process.pid, place.pane.clone()))
+    }
+
+    #[test]
+    fn a_registration_decides_where_a_session_is_unless_it_cannot_say() {
+        let (here, nowhere) = (pane("7", 100), pane("", 100));
+        let (reported, unplaced) = (pane("9", 200), pane("", 200));
+        // Registered with a pane: the report has nothing to add.
+        assert_eq!(answer(Some(&here), None), Some((100, "7".into())));
+        assert_eq!(
+            answer(Some(&here), Some(&reported)),
+            Some((100, "7".into()))
+        );
+        // Registered without one: the report places it, and the registered
+        // process still vouches for it.
+        assert_eq!(
+            answer(Some(&nowhere), Some(&reported)),
+            Some((100, "9".into()))
+        );
+        assert_eq!(
+            answer(Some(&nowhere), Some(&unplaced)),
+            Some((100, "".into()))
+        );
+        assert_eq!(answer(Some(&nowhere), None), Some((100, "".into())));
+        // Never registered: the report is all there is.
+        assert_eq!(answer(None, Some(&reported)), Some((200, "9".into())));
+        assert_eq!(answer(None, None), None);
+    }
+
+    /// The filled-in location is the report's whole location, multiplexer
+    /// and all, not just its pane number under the registration's.
+    #[test]
+    fn a_report_that_places_a_registration_brings_its_multiplexer() {
+        let nowhere = pane("", 100);
+        let reported = register::Pane {
+            mux: "tmux".into(),
+            mux_session: "main".into(),
+            pane: "%3".into(),
+            ..Default::default()
+        };
+        let (process, place) = located(Some(&nowhere), Some(&reported)).unwrap();
+        assert_eq!(process.pid, 100);
+        assert_eq!(
+            (place.mux.as_str(), place.mux_session.as_str()),
+            ("tmux", "main")
+        );
     }
 }
 

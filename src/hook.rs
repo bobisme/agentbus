@@ -17,7 +17,7 @@
 //!
 //! Every path exits 0. A monitoring hook must never be able to wedge an agent.
 
-use crate::journal::DRIFT;
+use crate::journal::{Follower, DRIFT};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
@@ -500,78 +500,136 @@ pub fn default_spool(state_dir: &Path) -> PathBuf {
     state_dir.join("hook-spool")
 }
 
-/// Move ready spool records into observer-owned journals, deduplicating the
-/// crash window between durable append and spool acknowledgement.
-pub fn drain_to_journals(spool: &Path, register: &Path, inbox: &Path) -> bool {
-    let mut ready: Vec<PathBuf> = std::fs::read_dir(spool)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "ready"))
-                .collect()
-        })
-        .unwrap_or_default();
-    ready.sort();
-    if ready.is_empty() {
-        return false;
-    }
-    let mut seen = spool_ids(register);
-    seen.extend(spool_ids(inbox));
-    let mut register_lines = Vec::new();
-    let mut inbox_lines = Vec::new();
-    let mut register_files = Vec::new();
-    let mut inbox_files = Vec::new();
-    let mut duplicate_files = Vec::new();
-    for path in ready {
-        let Some(record) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        else {
-            continue;
-        };
-        let Some(id) = record.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if seen.contains(id) {
-            duplicate_files.push(path);
-            continue;
+/// What one drain did.
+#[derive(Default)]
+pub struct Drained {
+    /// Whether anything reached either journal.
+    pub any: bool,
+    /// The transcript of each session that registered: the ones about to be
+    /// written to, for whoever watches transcripts to look at first.
+    pub transcripts: Vec<PathBuf>,
+}
+
+/// Moves ready spool records into the observer-owned journals, once each.
+///
+/// A record is appended and then its spool file removed, and a crash between
+/// the two leaves a file whose record is already in a journal. Telling those
+/// apart used to mean reading both journals through for the ids in them, on
+/// every drain: megabytes read for each hook that fired, to rule out something
+/// that can only have happened before this process started.
+///
+/// So the journals are read for that once. A drain that read every file in
+/// the spool and appended what it meant to leaves only files it knows about:
+/// those it could not remove, which it remembers, and those that arrive
+/// later, which are new. The journals are read again after a drain that fell
+/// short of that: what a failed append left behind is not known, and nor is
+/// what a file that could not be read holds.
+#[derive(Default)]
+pub struct Drain {
+    /// Whether every record in a journal whose spool file may still exist is
+    /// in `unacknowledged`.
+    primed: bool,
+    /// Records appended whose spool files would not go away.
+    unacknowledged: BTreeSet<String>,
+}
+
+impl Drain {
+    pub fn run(&mut self, spool: &Path, register: &Path, inbox: &Path) -> Drained {
+        let mut ready: Vec<PathBuf> = std::fs::read_dir(spool)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "ready"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ready.sort();
+        if ready.is_empty() {
+            return Drained::default();
         }
-        let channel = record.get("channel").and_then(Value::as_str).unwrap_or("");
-        let Some(mut payload) = record.get("payload").cloned() else {
-            continue;
-        };
-        let Some(object) = payload.as_object_mut() else {
-            continue;
-        };
-        object.insert("_spool_id".into(), json!(id));
-        object.insert(
-            "_spooled_at".into(),
-            record.get("queued_at").cloned().unwrap_or(json!(0)),
-        );
-        match channel {
-            "register" => {
-                register_lines.push(payload.to_string());
-                register_files.push(path);
-            }
-            "inbox" => {
-                inbox_lines.push(payload.to_string());
-                inbox_files.push(path);
-            }
-            _ => {}
+        // What was remembered is used up either way: this drain meets every
+        // file there is, and remembers afresh the ones it cannot remove.
+        let mut seen = std::mem::take(&mut self.unacknowledged);
+        if !self.primed {
+            seen = spool_ids(register);
+            seen.extend(spool_ids(inbox));
         }
-        seen.insert(id.to_string());
+        let mut register_lines = Vec::new();
+        let mut inbox_lines = Vec::new();
+        let mut register_files = Vec::new();
+        let mut inbox_files = Vec::new();
+        let mut duplicate_files = Vec::new();
+        let mut transcripts = Vec::new();
+        let mut read_them_all = true;
+        for path in ready {
+            // A file that cannot be read may hold a record already appended.
+            let Ok(bytes) = std::fs::read(&path) else {
+                read_them_all = false;
+                continue;
+            };
+            // A file that is not a record was never appended as one.
+            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(id) = record.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.contains(id) {
+                duplicate_files.push((path, id.to_string()));
+                continue;
+            }
+            let channel = record.get("channel").and_then(Value::as_str).unwrap_or("");
+            let Some(mut payload) = record.get("payload").cloned() else {
+                continue;
+            };
+            let Some(object) = payload.as_object_mut() else {
+                continue;
+            };
+            object.insert("_spool_id".into(), json!(id));
+            object.insert(
+                "_spooled_at".into(),
+                record.get("queued_at").cloned().unwrap_or(json!(0)),
+            );
+            match channel {
+                "register" => {
+                    let transcript = s(&payload, "transcript");
+                    if !transcript.is_empty() {
+                        transcripts.push(PathBuf::from(transcript));
+                    }
+                    register_lines.push(payload.to_string());
+                    register_files.push((path, id.to_string()));
+                }
+                "inbox" => {
+                    inbox_lines.push(payload.to_string());
+                    inbox_files.push((path, id.to_string()));
+                }
+                _ => {}
+            }
+            seen.insert(id.to_string());
+        }
+        let register_ok = append_lines(register, &register_lines);
+        let inbox_ok = append_lines(inbox, &inbox_lines);
+        if register_ok {
+            acknowledge(&register_files, &mut self.unacknowledged);
+        }
+        if inbox_ok {
+            acknowledge(&inbox_files, &mut self.unacknowledged);
+        }
+        acknowledge(&duplicate_files, &mut self.unacknowledged);
+        self.primed = register_ok && inbox_ok && read_them_all;
+        Drained {
+            any: (register_ok && !register_lines.is_empty())
+                || (inbox_ok && !inbox_lines.is_empty()),
+            transcripts,
+        }
     }
-    let register_ok = append_lines(register, &register_lines);
-    let inbox_ok = append_lines(inbox, &inbox_lines);
-    if register_ok {
-        acknowledge(&register_files);
-    }
-    if inbox_ok {
-        acknowledge(&inbox_files);
-    }
-    acknowledge(&duplicate_files);
-    (register_ok && !register_lines.is_empty()) || (inbox_ok && !inbox_lines.is_empty())
+}
+
+/// One drain by an observer that remembers nothing, as one just started is.
+#[cfg(test)]
+fn drain_to_journals(spool: &Path, register: &Path, inbox: &Path) -> bool {
+    Drain::default().run(spool, register, inbox).any
 }
 
 fn append_lines(path: &Path, lines: &[String]) -> bool {
@@ -595,9 +653,13 @@ fn append_lines(path: &Path, lines: &[String]) -> bool {
     file.write_all(text.as_bytes()).is_ok() && file.sync_data().is_ok()
 }
 
-fn acknowledge(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
+/// Remove the spool files of records that are now in a journal, and note the
+/// id of any that will not go: it is in a journal, and will be met again.
+fn acknowledge(files: &[(PathBuf, String)], unacknowledged: &mut BTreeSet<String>) {
+    for (path, id) in files {
+        if std::fs::remove_file(path).is_err() && path.exists() {
+            unacknowledged.insert(id.clone());
+        }
     }
 }
 
@@ -619,6 +681,61 @@ fn spool_ids(path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// What is known of the inbox without reading it: enough to tell whether
+/// compacting it is due.
+///
+/// That is asked after every drain, and nearly always the answer is no. Asked
+/// of the file, it cost reading and parsing all of it each time.
+#[derive(Default)]
+pub struct Inbox {
+    follower: Follower,
+    /// How many records it holds.
+    held: usize,
+    /// The earliest time any of them was queued at.
+    oldest: Option<u64>,
+}
+
+impl Inbox {
+    /// [`compact_inbox`], once what is already known of the file says it is
+    /// due. The file is the observer's to replace, so having replaced it
+    /// this starts over on whatever is there now.
+    pub fn compact(&mut self, path: &Path, now: u64) -> bool {
+        let polled = self.follower.poll(path);
+        if polled.fresh {
+            self.held = 0;
+            self.oldest = None;
+        }
+        for line in &polled.lines {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            self.held += 1;
+            if let Some(queued) = value.get("_spooled_at").and_then(Value::as_u64) {
+                self.oldest = Some(self.oldest.map_or(queued, |oldest| oldest.min(queued)));
+            }
+        }
+        let stale = self.oldest.is_some_and(|oldest| oldest < overdue(now));
+        if !stale && !crowded(self.held, self.follower.offset() as usize) {
+            return false;
+        }
+        let compacted = compact_inbox(path, now);
+        *self = Self::default();
+        compacted
+    }
+}
+
+/// Records queued before this are past the age limit by more than the slack.
+fn overdue(now: u64) -> u64 {
+    now.saturating_sub(JOURNAL_MAX_AGE_SECS + JOURNAL_MAX_AGE_SECS / DRIFT as u64)
+}
+
+/// Whether an inbox of this many records and bytes is past a bound by more
+/// than the slack.
+fn crowded(records: usize, bytes: usize) -> bool {
+    records > JOURNAL_MAX_RECORDS + JOURNAL_MAX_RECORDS / DRIFT
+        || bytes > JOURNAL_MAX_BYTES + JOURNAL_MAX_BYTES / DRIFT
+}
+
 /// Compact the observer-owned inbox after its current cursor has consumed it.
 ///
 /// Only once a bound has been overshot by an eighth, and then back to the
@@ -632,7 +749,7 @@ pub fn compact_inbox(path: &Path, now: u64) -> bool {
         return false;
     };
     let cutoff = now.saturating_sub(JOURNAL_MAX_AGE_SECS);
-    let overdue = cutoff.saturating_sub(JOURNAL_MAX_AGE_SECS / DRIFT as u64);
+    let overdue = overdue(now);
     let mut stale = false;
     let mut held = 0;
     let mut lines: Vec<String> = text
@@ -648,9 +765,7 @@ pub fn compact_inbox(path: &Path, now: u64) -> bool {
             Some(value.to_string())
         })
         .collect();
-    let crowded = held > JOURNAL_MAX_RECORDS + JOURNAL_MAX_RECORDS / DRIFT
-        || text.len() > JOURNAL_MAX_BYTES + JOURNAL_MAX_BYTES / DRIFT;
-    if !stale && !crowded {
+    if !stale && !crowded(held, text.len()) {
         return false;
     }
     if lines.len() > JOURNAL_MAX_RECORDS {
@@ -855,6 +970,293 @@ mod tests {
         assert!(!drain_to_journals(&spool, &register, &inbox));
         assert_eq!(std::fs::read_to_string(inbox).unwrap().lines().count(), 1);
         assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
+    }
+
+    fn only_spool_file(spool: &Path) -> PathBuf {
+        let mut files = std::fs::read_dir(spool).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        path
+    }
+
+    fn lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).unwrap().lines().count()
+    }
+
+    /// The crash window without the crash: the record is in the journal and
+    /// its spool file is still there, because it would not be removed.
+    #[test]
+    fn a_record_whose_spool_file_will_not_go_is_appended_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let (spool, register, inbox) = fixture("unacknowledged");
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"s"})
+        ));
+        let mode = |mode| std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(mode));
+        // Readable, but nothing in it can be unlinked.
+        mode(0o500).unwrap();
+        let mut drain = Drain::default();
+        assert!(drain.run(&spool, &register, &inbox).any);
+        if std::fs::read_dir(&spool).unwrap().count() == 0 {
+            // Running as root, which no permission stops.
+            mode(0o700).unwrap();
+            return;
+        }
+        // Met again, drain after drain, and not appended again.
+        for _ in 0..3 {
+            assert!(!drain.run(&spool, &register, &inbox).any);
+            assert_eq!(lines(&inbox), 1);
+        }
+        mode(0o700).unwrap();
+        assert!(!drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 1);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+        // And it is not held against a later record.
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"t"})
+        ));
+        assert!(drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 2);
+    }
+
+    /// What a failed append left in the journal is not known, so the next
+    /// drain finds out from the journal rather than from memory.
+    #[test]
+    fn a_failed_append_is_settled_by_reading_the_journals_again() {
+        let (spool, register, inbox) = fixture("failed-append");
+        let mut drain = Drain::default();
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"a"})
+        ));
+        assert!(drain.run(&spool, &register, &inbox).any);
+
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"b"})
+        ));
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(only_spool_file(&spool)).unwrap())
+                .unwrap();
+        let id = record["id"].as_str().unwrap();
+        // The inbox cannot be appended to: it is a directory.
+        let aside = inbox.with_extension("aside");
+        std::fs::rename(&inbox, &aside).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        assert!(!drain.run(&spool, &register, &inbox).any);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
+
+        // Back, and with the record in it after all, as when the write
+        // landed and only the report of it failed.
+        std::fs::remove_dir(&inbox).unwrap();
+        std::fs::rename(&aside, &inbox).unwrap();
+        let landed = json!({"kind":"state", "session":"b", "_spool_id": id}).to_string() + "\n";
+        std::fs::write(&inbox, std::fs::read_to_string(&inbox).unwrap() + &landed).unwrap();
+        assert!(!drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 2);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+    }
+
+    /// A spool file that cannot be read may hold a record that is already in
+    /// a journal, so a drain that met one does not vouch for the journals.
+    #[test]
+    fn a_spool_file_that_could_not_be_read_sends_the_next_drain_to_the_journals() {
+        use std::os::unix::fs::PermissionsExt;
+        let (spool, register, inbox) = fixture("unreadable");
+        let mut drain = Drain::default();
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"a"})
+        ));
+        assert!(drain.run(&spool, &register, &inbox).any);
+
+        // In the inbox already, and in the spool where it cannot be read.
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"b"})
+        ));
+        let file = only_spool_file(&spool);
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let landed = json!({"kind":"state", "session":"b", "_spool_id": record["id"]});
+        std::fs::write(
+            &inbox,
+            std::fs::read_to_string(&inbox).unwrap() + &landed.to_string() + "\n",
+        )
+        .unwrap();
+        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Running as root, which no permission stops.
+            return;
+        }
+        assert!(!drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 2);
+
+        mode(0o600).unwrap();
+        assert!(!drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 2);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+    }
+
+    /// The saving itself, pinned from the outside: after a clean drain the
+    /// journals are not read for ids, so one planted there since is not seen.
+    /// Nothing but a drain writes spool ids into them, which is why that is
+    /// safe, and a drain that has just started does read them.
+    #[test]
+    fn only_a_drain_that_cannot_vouch_for_the_journals_reads_them() {
+        let (spool, register, inbox) = fixture("primed");
+        let mut drain = Drain::default();
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"a"})
+        ));
+        assert!(drain.run(&spool, &register, &inbox).any);
+
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"state", "session":"b"})
+        ));
+        let text = std::fs::read_to_string(only_spool_file(&spool)).unwrap();
+        let record: Value = serde_json::from_str(&text).unwrap();
+        let planted = json!({"kind":"state", "session":"b", "_spool_id": record["id"]});
+        std::fs::write(
+            &inbox,
+            std::fs::read_to_string(&inbox).unwrap() + &planted.to_string() + "\n",
+        )
+        .unwrap();
+        assert!(drain.run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 3);
+
+        // The same record again, to a drain with nothing to go on.
+        std::fs::write(spool.join("again.ready"), text).unwrap();
+        assert!(!Drain::default().run(&spool, &register, &inbox).any);
+        assert_eq!(lines(&inbox), 3);
+    }
+
+    #[test]
+    fn a_drain_says_which_transcripts_were_registered() {
+        let (spool, register, inbox) = fixture("transcripts");
+        let registration = |session: &str, transcript: &str| json!({"session_id": session, "transcript": transcript, "pane": "1"});
+        assert!(enqueue(&spool, "register", registration("a", "/t/a.jsonl")));
+        // One that names none, and a report, which is not a registration.
+        assert!(enqueue(&spool, "register", registration("b", "")));
+        assert!(enqueue(
+            &spool,
+            "inbox",
+            json!({"kind":"turn_end", "session":"c", "transcript":"/t/c.jsonl"})
+        ));
+        let mut drain = Drain::default();
+        let drained = drain.run(&spool, &register, &inbox);
+        assert!(drained.any);
+        assert_eq!(drained.transcripts, [PathBuf::from("/t/a.jsonl")]);
+        assert_eq!((lines(&register), lines(&inbox)), (2, 1));
+        // Nothing waiting, nothing said.
+        let idle = drain.run(&spool, &register, &inbox);
+        assert!(!idle.any && idle.transcripts.is_empty());
+    }
+
+    /// Deciding from what was kept up with must come out as deciding from
+    /// the whole file does, every time, or one of them is wrong.
+    #[test]
+    fn compacting_from_what_is_known_matches_compacting_from_the_file() {
+        let (_, known, whole) = fixture("compact-known");
+        let append = |text: &str| {
+            for path in [&known, &whole] {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                file.write_all(text.as_bytes()).unwrap();
+            }
+        };
+        let mut inbox = Inbox::default();
+        let mut compactions = Vec::new();
+        let mut check = |step: &str, now: u64| {
+            let did = inbox.compact(&known, now);
+            assert_eq!(did, compact_inbox(&whole, now), "{step}");
+            assert_eq!(
+                std::fs::read_to_string(&known).ok(),
+                std::fs::read_to_string(&whole).ok(),
+                "{step}"
+            );
+            if did {
+                compactions.push(step.to_string());
+            }
+        };
+
+        // Nothing there at all, then nearly as much as is allowed.
+        let start = 1_000_000;
+        check("empty", start);
+        let allowed = JOURNAL_MAX_RECORDS + JOURNAL_MAX_RECORDS / DRIFT;
+        let bulk: String = (0..allowed - 3)
+            .map(|n| queued(&format!("s{n}"), start + n as u64))
+            .collect();
+        append(&bulk);
+        check("nearly full", start);
+        // Lines that are no record do not count towards it, in either.
+        append("not json\n");
+        append("{\"kind\":\"state\",\"session\":\"undated\"}\n");
+        check("undated", start);
+        for n in 0..6 {
+            append(&queued(&format!("more{n}"), start + 20_000));
+            check(&format!("more{n}"), start + 20_000);
+        }
+        // Then time alone. That trim took the file from one past what is
+        // allowed back to the limit, so the oldest record left is the one
+        // after those; it passes the age limit and its slack.
+        let oldest = start + (allowed + 1 - JOURNAL_MAX_RECORDS) as u64;
+        let limit = oldest + JOURNAL_MAX_AGE_SECS + SLACK;
+        append(&queued("later", limit));
+        check("at the limit", limit);
+        check("past the limit", limit + 1);
+        append(&queued("last", limit + 2));
+        check("after", limit + 2);
+
+        drop(check);
+        assert_eq!(compactions, ["more2", "past the limit"]);
+    }
+
+    /// What is counted is what is in the file now. An inbox that is not the
+    /// one counted before is counted from its first line.
+    #[test]
+    fn the_inbox_tally_starts_over_with_a_file_that_is_not_the_one_it_counted() {
+        let (_, _, path) = fixture("tally-fresh");
+        let mut inbox = Inbox::default();
+        std::fs::write(&path, queued("a", 50) + &queued("b", 40) + "not json\n").unwrap();
+        assert!(!inbox.compact(&path, 100));
+        assert_eq!((inbox.held, inbox.oldest), (2, Some(40)));
+        // Appended to: counted on from where it was.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(queued("c", 60).as_bytes()).unwrap();
+        assert!(!inbox.compact(&path, 100));
+        assert_eq!((inbox.held, inbox.oldest), (3, Some(40)));
+
+        // Replaced. The old file is held open, so that its inode cannot be
+        // handed straight to the replacement.
+        let _held = std::fs::File::open(&path).unwrap();
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, queued("z", 70)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(!inbox.compact(&path, 100));
+        assert_eq!((inbox.held, inbox.oldest), (1, Some(70)));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!inbox.compact(&path, 100));
+        assert_eq!((inbox.held, inbox.oldest), (0, None));
     }
 
     /// A record queued at `at`, as `drain_to_journals` writes one.

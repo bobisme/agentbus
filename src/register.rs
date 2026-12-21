@@ -4,7 +4,7 @@
 //! one fact that has to be reported rather than observed, so it is kept
 //! deliberately small: an identity bridge, not a second data source.
 
-use crate::journal::{Stamp, DRIFT};
+use crate::journal::{Follower, DRIFT};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -40,8 +40,7 @@ pub fn compact(path: &Path, max_sessions: usize) -> bool {
     if records.len() > max_sessions {
         records.drain(..records.len() - max_sessions);
     }
-    let surplus = written - records.len();
-    if surplus.saturating_mul(DRIFT) <= records.len() {
+    if !overgrown(written, records.len()) {
         return false;
     }
     let mut compacted = records
@@ -88,72 +87,101 @@ pub struct Pane {
     pub registered_tick: u64,
 }
 
-/// `load`, repeated only when the file is not the one last read.
+/// The registrations, kept up with rather than read again.
 ///
-/// The observer wants the registrations on every pass, a few times a second,
-/// and the file changes when someone starts a session or sends a prompt. Read
-/// in full each time, that was most of a megabyte parsed per pass to learn
-/// what it learnt the pass before.
+/// The observer wants them on every pass, a few times a second, and the file
+/// changes when someone starts a session or sends a prompt: by one line,
+/// appended. Read in full for that line, it was most of a megabyte parsed to
+/// learn one session's pane, and parsed again to decide the file was not yet
+/// worth compacting.
 #[derive(Default)]
 pub struct Cached {
-    stamp: Option<Stamp>,
+    follower: Follower,
     panes: BTreeMap<String, Pane>,
+    /// How many lines the file holds, superseded ones included.
+    written: usize,
 }
 
 impl Cached {
     pub fn load(&mut self, path: &Path) -> &BTreeMap<String, Pane> {
-        // Stamped before it is read. If the file changes between the two,
-        // what is held is newer than its stamp says, and the next pass reads
-        // again for nothing; the other order would hold stale registrations
-        // under a current stamp until the file next changed.
-        let stamp = Stamp::of(path);
-        if stamp.is_none() || stamp != self.stamp {
-            self.panes = load(path);
-            self.stamp = stamp;
+        let polled = self.follower.poll(path);
+        if polled.fresh {
+            self.panes.clear();
+            self.written = 0;
+        }
+        for line in &polled.lines {
+            self.written += 1;
+            if let Some((session, pane)) = registration(line) {
+                self.panes.insert(session, pane);
+            }
         }
         &self.panes
     }
+
+    /// The registrations as of the last `load`, without looking for more.
+    pub fn held(&self) -> &BTreeMap<String, Pane> {
+        &self.panes
+    }
+
+    /// [`compact`], once what is already known of the file says it is due.
+    ///
+    /// The file is the observer's to replace, so having replaced it this
+    /// starts over on whatever is there now.
+    pub fn compact(&mut self, path: &Path, max_sessions: usize) -> bool {
+        self.load(path);
+        let kept = self.panes.len().min(max_sessions);
+        if !overgrown(self.written, kept) {
+            return false;
+        }
+        let compacted = compact(path, max_sessions);
+        self.follower = Follower::default();
+        compacted
+    }
+}
+
+/// Whether a file of `written` lines, of which `kept` would survive, has
+/// enough in it that would not to be worth rewriting.
+fn overgrown(written: usize, kept: usize) -> bool {
+    written.saturating_sub(kept).saturating_mul(DRIFT) > kept
 }
 
 /// Read every registration, newest wins. Re-read in full rather than tailed:
 /// these are idempotent facts, so replaying them is free and the file can be
 /// truncated by the hook without losing anything that still matters.
 pub fn load(path: &Path) -> BTreeMap<String, Pane> {
-    let mut out = BTreeMap::new();
-    let Ok(txt) = std::fs::read_to_string(path) else {
-        return out;
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(registration)
+        .collect()
+}
+
+/// One line of the register: the session it is about, and where that is.
+fn registration(line: &str) -> Option<(String, Pane)> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
     };
-    for line in txt.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let s = |k: &str| {
-            v.get(k)
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string()
-        };
-        let number = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-        let session = s("session_id");
-        if session.is_empty() {
-            continue;
-        }
-        out.insert(
-            session,
-            Pane {
-                mux: s("mux"),
-                mux_session: s("mux_session"),
-                pane: s("pane"),
-                transcript: s("transcript"),
-                pid: number("pid"),
-                starttime: number("starttime"),
-                host_pid: number("host_pid"),
-                host_starttime: number("host_starttime"),
-                registered_tick: number("registered_tick"),
-            },
-        );
+    let number = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let session = s("session_id");
+    if session.is_empty() {
+        return None;
     }
-    out
+    let pane = Pane {
+        mux: s("mux"),
+        mux_session: s("mux_session"),
+        pane: s("pane"),
+        transcript: s("transcript"),
+        pid: number("pid"),
+        starttime: number("starttime"),
+        host_pid: number("host_pid"),
+        host_starttime: number("host_starttime"),
+        registered_tick: number("registered_tick"),
+    };
+    Some((session, pane))
 }
 
 /// A registration holds while the exact process that made it is still alive.
@@ -275,7 +303,7 @@ mod tests {
         assert_eq!(loaded["a"].pane, "new");
     }
 
-    fn registration(session: &str, pane: &str) -> String {
+    fn registration_line(session: &str, pane: &str) -> String {
         format!("{{\"session_id\":\"{session}\",\"pane\":\"{pane}\"}}\n")
     }
 
@@ -288,17 +316,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("register.jsonl");
         let mut text: String = (0..16)
-            .map(|n| registration(&format!("s{n}"), "old"))
+            .map(|n| registration_line(&format!("s{n}"), "old"))
             .collect();
-        text += &registration("s0", "new");
-        text += &registration("s1", "new");
+        text += &registration_line("s0", "new");
+        text += &registration_line("s1", "new");
         std::fs::write(&path, &text).unwrap();
         // Two superseded lines beside sixteen sessions: exactly an eighth.
         assert!(!compact(&path, 10_000));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(load(&path)["s0"].pane, "new");
 
-        text += &registration("s2", "new");
+        text += &registration_line("s2", "new");
         std::fs::write(&path, &text).unwrap();
         assert!(compact(&path, 10_000));
         let compacted = std::fs::read_to_string(&path).unwrap();
@@ -308,6 +336,54 @@ mod tests {
             (loaded["s2"].pane.as_str(), loaded["s3"].pane.as_str()),
             ("new", "old")
         );
+    }
+
+    /// Deciding from what was kept up with must come out as deciding from
+    /// the whole file does, every time, or one of them is wrong.
+    #[test]
+    fn compacting_from_what_is_known_matches_compacting_from_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("agentbus-register-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (known, whole) = (dir.join("known.jsonl"), dir.join("whole.jsonl"));
+        let append = |path: &Path, line: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+        };
+        let mut cached = Cached::default();
+        let mut compactions = 0;
+        // Forty sessions, capped at thirty-two, registering again and again
+        // in an order that repeats some far more than others.
+        for step in 0..600usize {
+            let session = format!("s{}", (step * step + step / 7) % 40);
+            let line = match step % 50 {
+                // Now and then, something that is no registration at all.
+                49 => "not json\n".to_string(),
+                _ => registration_line(&session, &format!("p{step}")),
+            };
+            append(&known, &line);
+            append(&whole, &line);
+            let did = cached.compact(&known, 32);
+            assert_eq!(did, compact(&whole, 32), "at step {step}");
+            compactions += usize::from(did);
+            assert_eq!(
+                std::fs::read_to_string(&known).unwrap(),
+                std::fs::read_to_string(&whole).unwrap(),
+                "at step {step}"
+            );
+            let loaded = load(&whole);
+            assert_eq!(cached.load(&known).len(), loaded.len(), "at step {step}");
+            for (session, pane) in cached.load(&known) {
+                assert_eq!(pane.pane, loaded[session].pane, "at step {step}");
+            }
+        }
+        // Often enough to have been exercised, and nothing like every time.
+        assert!((5..200).contains(&compactions), "{compactions} compactions");
     }
 
     #[test]
@@ -320,18 +396,18 @@ mod tests {
         let mut cached = Cached::default();
         assert!(cached.load(&path).is_empty());
 
-        std::fs::write(&path, registration("a", "one")).unwrap();
+        std::fs::write(&path, registration_line("a", "one")).unwrap();
         assert_eq!(cached.load(&path)["a"].pane, "one");
         // Appended to, as a drain does.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap();
-        std::io::Write::write_all(&mut file, registration("a", "two").as_bytes()).unwrap();
+        std::io::Write::write_all(&mut file, registration_line("a", "two").as_bytes()).unwrap();
         assert_eq!(cached.load(&path)["a"].pane, "two");
         // Replaced, as a compaction does: a different file of the same name.
         let tmp = dir.join("register.jsonl.tmp");
-        std::fs::write(&tmp, registration("b", "six")).unwrap();
+        std::fs::write(&tmp, registration_line("b", "six")).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
         assert_eq!(cached.load(&path).keys().collect::<Vec<_>>(), ["b"]);
 

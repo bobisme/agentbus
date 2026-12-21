@@ -186,6 +186,71 @@ pub fn read(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One reader's place in a file that is appended to, or replaced whole, and
+/// never rewritten where it lies.
+///
+/// Whoever keeps something derived from such a file — the newest registration
+/// for each session, how many records an inbox holds — used to read all of it
+/// again to learn what the last line appended had changed. A follower hands
+/// over the lines added since it last looked, and says when what it hands
+/// over is instead the file from its beginning, because it is not the file
+/// that was being followed or is shorter than was read of it.
+///
+/// A file put in the place of the one followed is told apart by being a
+/// different file, or a shorter one. One that is neither goes unnoticed, so
+/// whoever replaces a file it is itself following starts a new follower.
+#[derive(Default)]
+pub struct Follower {
+    /// The file last read, and how far into it.
+    at: Option<(Stamp, u64)>,
+}
+
+/// What a [`Follower`] read.
+pub struct Polled {
+    /// Whether `lines` is everything in the file, so that whatever was built
+    /// from earlier lines is to be discarded first. Also when there is no
+    /// file, and so no lines.
+    pub fresh: bool,
+    pub lines: Vec<String>,
+}
+
+impl Follower {
+    pub fn poll(&mut self, path: &Path) -> Polled {
+        // Nearly always nothing has been added, and one stat says so.
+        if let (Some(now), Some((then, offset))) = (Stamp::of(path), &self.at) {
+            if now.same_file(then) && now.len == *offset {
+                return Polled {
+                    fresh: false,
+                    lines: Vec::new(),
+                };
+            }
+        }
+        let Some((mut file, stamp)) = open(path) else {
+            self.at = None;
+            return Polled {
+                fresh: true,
+                lines: Vec::new(),
+            };
+        };
+        let from = match &self.at {
+            Some((then, offset)) if stamp.same_file(then) && stamp.len >= *offset => *offset,
+            _ => 0,
+        };
+        let (lines, offset) = read_from(&mut file, from);
+        self.at = Some((stamp, offset));
+        Polled {
+            fresh: from == 0,
+            lines,
+        }
+    }
+
+    /// How many bytes of the file have been read: all of it, short of a line
+    /// still being written.
+    pub fn offset(&self) -> u64 {
+        self.at.as_ref().map_or(0, |(_, offset)| *offset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +319,89 @@ mod tests {
         let _held = File::open(&path).unwrap();
         assert!(start(&path, "t2"));
         assert!(!Stamp::of(&path).unwrap().same_file(&first));
+    }
+
+    fn add(path: &Path, text: &str) {
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_follower_hands_over_only_what_was_added() {
+        let path = dir("follow").join("register.jsonl");
+        let mut follower = Follower::default();
+        add(&path, "one\ntwo\n");
+        let first = follower.poll(&path);
+        assert!(first.fresh);
+        assert_eq!(first.lines, ["one", "two"]);
+        assert_eq!(follower.offset(), 8);
+
+        let idle = follower.poll(&path);
+        assert!(!idle.fresh);
+        assert!(idle.lines.is_empty());
+
+        add(&path, "three\nfo");
+        let next = follower.poll(&path);
+        assert!(!next.fresh);
+        assert_eq!(next.lines, ["three"]);
+        // The line still being written is not counted as read.
+        assert_eq!(follower.offset(), 14);
+        add(&path, "ur\n");
+        let last = follower.poll(&path);
+        assert!(!last.fresh);
+        assert_eq!(last.lines, ["four"]);
+        assert_eq!(follower.offset(), 19);
+    }
+
+    #[test]
+    fn a_follower_starts_over_on_a_file_that_is_not_the_one_it_was_reading() {
+        let dir = dir("follow-replaced");
+        let path = dir.join("register.jsonl");
+        let mut follower = Follower::default();
+        add(&path, "one\ntwo\nthree\n");
+        follower.poll(&path);
+
+        // Replaced by rename with something longer, as a compaction is not
+        // but as nothing forbids. The old file is held open, so that its
+        // inode cannot be handed straight to the replacement.
+        let _held = File::open(&path).unwrap();
+        let tmp = dir.join("register.jsonl.tmp");
+        std::fs::write(&tmp, "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let replaced = follower.poll(&path);
+        assert!(replaced.fresh);
+        assert_eq!(replaced.lines.len(), 8);
+
+        // Cut short where it lies: the same file, with less in it than was read.
+        std::fs::write(&path, "z\n").unwrap();
+        let shorter = follower.poll(&path);
+        assert!(shorter.fresh);
+        assert_eq!(shorter.lines, ["z"]);
+    }
+
+    #[test]
+    fn a_follower_of_no_file_holds_nothing_and_picks_one_up_when_it_appears() {
+        let path = dir("follow-missing").join("register.jsonl");
+        let mut follower = Follower::default();
+        let none = follower.poll(&path);
+        assert!(none.fresh);
+        assert!(none.lines.is_empty());
+        assert_eq!(follower.offset(), 0);
+
+        add(&path, "one\n");
+        let found = follower.poll(&path);
+        assert!(found.fresh);
+        assert_eq!(found.lines, ["one"]);
+
+        std::fs::remove_file(&path).unwrap();
+        let gone = follower.poll(&path);
+        assert!(gone.fresh);
+        assert!(gone.lines.is_empty());
+        assert_eq!(follower.offset(), 0);
     }
 
     #[test]
