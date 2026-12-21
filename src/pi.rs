@@ -237,6 +237,7 @@ pub fn normalize(v: &Value, session: &str, turn: &mut Turn) -> Vec<Event> {
                     let output = usage("output");
                     if context > 0 || output > 0 {
                         out.push(mk(Kind::Tokens {
+                            limit: None,
                             output,
                             output_cumulative: false,
                             context,

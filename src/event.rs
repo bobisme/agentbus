@@ -75,6 +75,24 @@ pub enum Kind {
         /// per-message delta (Claude).
         output_cumulative: bool,
         context: u64,
+        /// The context window the agent itself reported, when it reports one.
+        /// Never inferred from a model name: a guessed denominator turns a
+        /// count into a confident, wrong percentage.
+        limit: Option<u64>,
+    },
+    /// A tool call finished, as the agent's own record of the result says.
+    ///
+    /// `child` names the subagent whose call it was, so its work is counted
+    /// against it and never also against the parent. `id` is the agent's id
+    /// for the call, used to drop a record read twice.
+    Outcome {
+        child: Option<String>,
+        id: Option<String>,
+        tool: Option<String>,
+        ok: bool,
+        /// Files the call changed, only when it succeeded and the record names
+        /// them. Line counts only when the record carries a diff.
+        edits: Vec<Edit>,
     },
     /// State asserted by an agent's own integration, for agents whose state
     /// reaches no file we can read. Unlike the derived states this may say
@@ -98,6 +116,40 @@ pub enum Kind {
         /// rather than reported.
         tool: Option<String>,
     },
+}
+
+/// One file a tool call changed. Paths are as the agent recorded them —
+/// absolute for every agent read so far — so the same relative path in two
+/// worktrees is two files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub path: String,
+    /// `None` when the record says the file changed but not by how much.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+impl Edit {
+    /// Count the lines a unified diff (or Claude's structured hunk lines)
+    /// adds and removes, skipping file headers.
+    pub fn from_diff_lines<'a>(path: &str, lines: impl IntoIterator<Item = &'a str>) -> Edit {
+        let (mut added, mut removed) = (0, 0);
+        for l in lines {
+            if l.starts_with("+++") || l.starts_with("---") {
+                continue;
+            }
+            if l.starts_with('+') {
+                added += 1;
+            } else if l.starts_with('-') {
+                removed += 1;
+            }
+        }
+        Edit {
+            path: path.to_string(),
+            added: Some(added),
+            removed: Some(removed),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,11 +221,39 @@ impl Event {
                 o.insert("name".into(), json!(name));
             }
             Kind::Tokens {
-                output, context, ..
+                output,
+                context,
+                limit,
+                ..
             } => {
                 o.insert("kind".into(), json!("tokens"));
                 o.insert("output".into(), json!(output));
                 o.insert("context".into(), json!(context));
+                if let Some(l) = limit {
+                    o.insert("context_limit".into(), json!(l));
+                }
+            }
+            Kind::Outcome {
+                child,
+                id,
+                tool,
+                ok,
+                edits,
+            } => {
+                o.insert("kind".into(), json!("outcome"));
+                o.insert("ok".into(), json!(ok));
+                if let Some(c) = child {
+                    o.insert("child".into(), json!(c));
+                }
+                if let Some(i) = id {
+                    o.insert("id".into(), json!(i));
+                }
+                if let Some(t) = tool {
+                    o.insert("tool".into(), json!(t));
+                }
+                if !edits.is_empty() {
+                    o.insert("edits".into(), edits_json(edits.iter()));
+                }
             }
             Kind::Subagent {
                 id,
@@ -212,6 +292,131 @@ impl Event {
     }
 }
 
+/// How many files one turn may list before it says it stopped counting.
+pub const MAX_EDITED_FILES: usize = 64;
+/// How many recent failures are kept, newest last.
+pub const MAX_FAILURES: usize = 5;
+/// How many call ids are remembered for dropping a record read twice.
+const MAX_SEEN_IDS: usize = 512;
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct FileWork {
+    /// Summed over the turn's edits; `None` once any edit to it was uncounted.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+    /// How many successful calls changed it.
+    pub edits: u64,
+    /// Epoch seconds of the last of them; zero when undated.
+    pub at: u64,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub tool: String,
+    pub at: u64,
+}
+
+/// What one turn's tool calls achieved, as far as the agent's records say.
+///
+/// Present only for agents whose records carry outcomes. An agent that never
+/// produced one has `None` here and publishes nothing, which a subscriber must
+/// read as "unknown" rather than "no failures, no edits".
+#[derive(Default, Debug, Clone)]
+pub struct Work {
+    pub ok: u64,
+    pub failed: u64,
+    /// Failures since the last success: the shape of an agent retrying
+    /// something that keeps not working.
+    pub streak: u64,
+    pub failures: std::collections::VecDeque<Failure>,
+    pub files: BTreeMap<String, FileWork>,
+    /// Files beyond `MAX_EDITED_FILES` were changed and not listed.
+    pub truncated: bool,
+    /// Epoch seconds of the last finished call: the latest evidence that the
+    /// turn is getting somewhere, as opposed to merely running.
+    pub progress_at: u64,
+    seen: std::collections::VecDeque<String>,
+}
+
+impl Work {
+    fn apply(
+        &mut self,
+        id: &Option<String>,
+        tool: &Option<String>,
+        ok: bool,
+        edits: &[Edit],
+        at: Option<u64>,
+    ) {
+        if let Some(id) = id {
+            if self.seen.contains(id) {
+                return;
+            }
+            if self.seen.len() >= MAX_SEEN_IDS {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id.clone());
+        }
+        let at = at.unwrap_or(0);
+        self.progress_at = self.progress_at.max(at);
+        if ok {
+            self.ok += 1;
+            self.streak = 0;
+        } else {
+            self.failed += 1;
+            self.streak += 1;
+            if self.failures.len() >= MAX_FAILURES {
+                self.failures.pop_front();
+            }
+            self.failures.push_back(Failure {
+                tool: tool.clone().unwrap_or_default(),
+                at,
+            });
+            return;
+        }
+        for e in edits {
+            if !self.files.contains_key(&e.path) && self.files.len() >= MAX_EDITED_FILES {
+                self.truncated = true;
+                continue;
+            }
+            let f = self.files.entry(e.path.clone()).or_insert(FileWork {
+                added: Some(0),
+                removed: Some(0),
+                ..Default::default()
+            });
+            f.added = f.added.zip(e.added).map(|(a, b)| a + b);
+            f.removed = f.removed.zip(e.removed).map(|(a, b)| a + b);
+            f.edits += 1;
+            f.at = f.at.max(at);
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.ok,
+            "failed": self.failed,
+            "failure_streak": self.streak,
+            "failures": self.failures.iter().map(|f| json!({"tool": f.tool, "at": f.at})).collect::<Vec<_>>(),
+            "files": self.files.iter().map(|(p, f)| json!({
+                "path": p,
+                "added": f.added,
+                "removed": f.removed,
+                "edits": f.edits,
+                "at": f.at,
+            })).collect::<Vec<_>>(),
+            "files_truncated": self.truncated,
+            "progress_at": self.progress_at,
+        })
+    }
+}
+
+fn edits_json<'a>(edits: impl Iterator<Item = &'a Edit>) -> Value {
+    Value::Array(
+        edits
+            .map(|e| json!({"path": e.path, "added": e.added, "removed": e.removed}))
+            .collect(),
+    )
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct SubState {
     pub agent_type: String,
@@ -227,6 +432,8 @@ pub struct SubState {
     pub started: u64,
     /// When it finished, for expiry. Set once, on the transition.
     pub done_since: Option<SystemTime>,
+    /// Its own calls' outcomes and edits, never folded into the parent's.
+    pub work: Option<Work>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -257,6 +464,16 @@ pub struct SessionState {
     pub tokens_out: u64,
     /// Current context occupancy — a level, not a running total.
     pub context: u64,
+    /// The context window the agent reported; zero when it reports none.
+    pub context_limit: u64,
+    /// Turns started this session, counting real prompts. Identifies the turn
+    /// `work` describes.
+    pub turn: u64,
+    /// Epoch seconds the current turn's prompt was written; zero if undated.
+    pub turn_started: u64,
+    /// The current turn's tool outcomes and edits, when the agent's records
+    /// carry them.
+    pub work: Option<Work>,
     pub last_ts: String,
     /// Where this session lives, from the register. Absent until a hook has
     /// reported it, or once the reporting process is gone.
@@ -329,6 +546,14 @@ impl Snapshot {
                 if !text.is_empty() {
                     s.label = text.clone();
                     s.tool_calls = 0;
+                    s.turn += 1;
+                    s.turn_started = at.unwrap_or(0);
+                    // Last turn's work is history. Kept as "known, empty"
+                    // rather than unknown when the agent is one that reports
+                    // outcomes, so a new turn reads as zero, not as missing.
+                    if s.work.is_some() {
+                        s.work = Some(Work::default());
+                    }
                     // A real new prompt starts a new turn, so last turn's
                     // finished subagents stop being interesting.
                     s.subagents.retain(|_, sub| sub.done_since.is_none());
@@ -360,7 +585,11 @@ impl Snapshot {
                 output,
                 output_cumulative,
                 context,
+                limit,
             } => {
+                if let Some(l) = limit.filter(|l| *l > 0) {
+                    s.context_limit = l;
+                }
                 if *output_cumulative {
                     // Take the max rather than assigning, so a stale line
                     // arriving late cannot rewind the counter.
@@ -371,6 +600,20 @@ impl Snapshot {
                 if *context > 0 {
                     s.context = *context;
                 }
+            }
+            Kind::Outcome {
+                child,
+                id,
+                tool,
+                ok,
+                edits,
+            } => {
+                let work = match child {
+                    Some(c) => &mut s.subagents.entry(c.clone()).or_default().work,
+                    None => &mut s.work,
+                };
+                work.get_or_insert_with(Work::default)
+                    .apply(id, tool, *ok, edits, at);
             }
             Kind::Subagent {
                 id,
@@ -452,7 +695,7 @@ impl Snapshot {
                     .subagents
                     .iter()
                     .map(|(sid, sub)| {
-                        json!({
+                        let mut o = json!({
                             "id": sid,
                             "state": sub.state,
                             "agent_type": sub.agent_type,
@@ -463,10 +706,14 @@ impl Snapshot {
                             "tools": sub.tools,
                             "last_tool": sub.last_tool,
                             "started": sub.started,
-                        })
+                        });
+                        if let Some(w) = &sub.work {
+                            o["work"] = w.to_json();
+                        }
+                        o
                     })
                     .collect();
-                json!({
+                let mut o = json!({
                     "session": id,
                     "source": s.source,
                     "title": s.title,
@@ -483,7 +730,18 @@ impl Snapshot {
                     "last_activity": s.last_ts,
                     "location": {"mux": s.mux, "session": s.mux_session, "pane": s.pane},
                     "subagents": subs,
-                })
+                    "turn": s.turn,
+                    "turn_started": s.turn_started,
+                });
+                // Additive and optional: absent means the agent's records do
+                // not say, which old and new subscribers both read as unknown.
+                if s.context_limit > 0 {
+                    o["tokens"]["context_limit"] = json!(s.context_limit);
+                }
+                if let Some(w) = &s.work {
+                    o["work"] = w.to_json();
+                }
+                o
             })
             .collect();
         json!({"version": SNAPSHOT_VERSION, "sessions": sessions})

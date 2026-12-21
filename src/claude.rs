@@ -17,7 +17,7 @@
 //! never reaches the transcript. Blocked detection therefore cannot move off the
 //! screen, which is why the plugin keeps its rule table.
 
-use crate::event::{one_line, Event, Kind};
+use crate::event::{one_line, Edit, Event, Kind};
 use serde_json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -47,6 +47,70 @@ pub struct Turn {
     /// the end, because collapsing is not reversible — by the time the turn
     /// closes, the paragraph structure is already gone.
     answer_full: Option<String>,
+    /// Tool names by call id, so a result — which names only the id — can say
+    /// which tool failed. Cleared at each turn boundary, so it stays small.
+    tool_names: std::collections::HashMap<String, String>,
+}
+
+/// The outcomes a `user` record reports: one per `tool_result` block.
+///
+/// Success is the absence of `is_error: true`. A record whose `toolUseResult`
+/// carries a `structuredPatch` (an edit) or `type: "create"` (a new file)
+/// changed `filePath`, and that edit belongs to the result it came with; line
+/// counts come from the patch's `+`/`-` lines, or the new file's line count.
+pub fn outcomes(
+    v: &Value,
+    child: Option<&str>,
+    names: &std::collections::HashMap<String, String>,
+) -> Vec<Kind> {
+    let Some(blocks) = v.pointer("/message/content").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let edit = v.get("toolUseResult").and_then(|r| {
+        let path = s(r, "filePath")?;
+        if let Some(hunks) = r.get("structuredPatch").and_then(|x| x.as_array()) {
+            if !hunks.is_empty() || s(r, "type").as_deref() != Some("create") {
+                let lines = hunks
+                    .iter()
+                    .filter_map(|h| h.get("lines").and_then(|l| l.as_array()))
+                    .flatten()
+                    .filter_map(|l| l.as_str());
+                return Some(Edit::from_diff_lines(&path, lines));
+            }
+        }
+        if s(r, "type").as_deref() == Some("create") {
+            let added = r
+                .get("content")
+                .and_then(|c| c.as_str())
+                .map(|c| c.lines().count() as u64);
+            return Some(Edit {
+                path,
+                added,
+                removed: Some(0),
+            });
+        }
+        None
+    });
+    let mut edit = edit;
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|x| x.as_str()) == Some("tool_result"))
+        .map(|b| {
+            let ok = b.get("is_error").and_then(|x| x.as_bool()) != Some(true);
+            let id = s(b, "tool_use_id");
+            Kind::Outcome {
+                child: child.map(str::to_string),
+                tool: id.as_ref().and_then(|i| names.get(i)).cloned(),
+                id,
+                ok,
+                edits: if ok {
+                    edit.take().into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect()
 }
 
 /// The text of a `user` record that genuinely starts a turn, if it is one.
@@ -165,7 +229,19 @@ pub fn normalize(v: &Value, fallback_session: &str, turn: &mut Turn) -> Vec<Even
         // it is written *after* the turn ends — this record is the one that
         // actually opens it.
         "user" => {
+            // Results of the turn's tool calls. A subagent's are in its own
+            // transcript; these sidechain flags are the parent's copies.
+            if !v
+                .get("isSidechain")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                for k in outcomes(v, None, &turn.tool_names) {
+                    out.push(mk(k));
+                }
+            }
             if let Some(t) = user_prompt(v) {
+                turn.tool_names.clear();
                 // Nothing the previous turn said is still pending. An
                 // interrupted turn never gets a turn_duration, and its
                 // half-answer must not surface as this turn's result.
@@ -207,6 +283,9 @@ pub fn normalize(v: &Value, fallback_session: &str, turn: &mut Turn) -> Vec<Even
                     match b.get("type").and_then(|x| x.as_str()).unwrap_or("") {
                         "tool_use" => {
                             if let Some(name) = s(b, "name") {
+                                if let Some(id) = s(b, "id") {
+                                    turn.tool_names.insert(id, name.clone());
+                                }
                                 out.push(mk(Kind::Tool { name }));
                             }
                         }
@@ -241,6 +320,7 @@ pub fn normalize(v: &Value, fallback_session: &str, turn: &mut Turn) -> Vec<Even
             let outp = usage("output_tokens");
             if context > 0 || outp > 0 {
                 out.push(mk(Kind::Tokens {
+                    limit: None,
                     output: outp,
                     output_cumulative: false,
                     context,
@@ -315,6 +395,19 @@ pub fn normalize_subagent(
         },
     };
     let mut out = Vec::new();
+    if v.get("type").and_then(|x| x.as_str()) == Some("user") {
+        // Its own calls' results, counted against it and never its parent.
+        // Tool names are not tracked here; the edit and the outcome are what
+        // matter, and both are on the result itself.
+        for kind in outcomes(v, Some(agent_id), &Default::default()) {
+            out.push(Event {
+                ts: ts.clone(),
+                source: "claude",
+                session: parent_session.to_string(),
+                kind,
+            });
+        }
+    }
     if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
         if let Some(blocks) = v.pointer("/message/content").and_then(|x| x.as_array()) {
             for b in blocks {
@@ -339,7 +432,7 @@ pub fn normalize_subagent(
     }
     // Even a record that says nothing new dates the subagent, which is the only
     // way its start time is known.
-    if out.is_empty() {
+    if !out.iter().any(|e| matches!(e.kind, Kind::Subagent { .. })) {
         out.push(mk(None, None));
     }
     out

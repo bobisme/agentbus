@@ -143,6 +143,46 @@ plausible timing — which is ambiguous the moment two agents share a repo. An
 empty location is also what a subscriber already sees when a binding goes stale,
 so it needs no new handling.
 
+### What a turn did
+
+Two additive fields describe the current turn's tool calls, for agents whose
+records say how they went. **Absent means unknown, not zero**: an agent whose
+records carry no outcomes publishes no `work`, and a subscriber must not show
+that as "no edits, no failures".
+
+```json
+"turn": 7, "turn_started": 1797816684,
+"tokens": { "output": 10274, "context": 192940, "context_limit": 258400 },
+"work": {
+  "ok": 45, "failed": 1, "failure_streak": 0,
+  "failures": [ { "tool": "exec", "at": 1797816900 } ],
+  "files": [ { "path": "/w/repo/src/lib.rs", "added": 12, "removed": 3,
+               "edits": 2, "at": 1797816950 } ],
+  "files_truncated": false, "progress_at": 1797816950
+}
+```
+
+- `turn` counts real prompts this session; `work` resets to empty with each.
+- `failure_streak` is failures since the last success, the shape of an agent
+  retrying something that keeps failing. `failures` keeps the last five.
+- `files` lists files changed by *successful* calls, by the path the agent
+  recorded (absolute so far, so the same relative path in two worktrees is two
+  files). `added`/`removed` are `null` when the record does not carry a diff.
+  At most 64 files are listed; `files_truncated` says more were changed.
+- `progress_at` is when the last call finished: evidence the turn is moving, as
+  opposed to merely running.
+- A subagent's own calls go in *its* `work`, never also its parent's.
+- `tokens.context_limit` appears only when the agent states its window (Codex
+  does, Claude Code does not). It is never guessed from a model name.
+- Only tool names, paths and counts are published — no prompts, command lines,
+  file contents or diff text. A call id read twice is counted once.
+
+| Agent | Outcomes | Edits and line counts |
+|---|---|---|
+| Claude Code | `tool_result.is_error` | `toolUseResult.structuredPatch`, or `type: "create"` line count |
+| Codex | `item_completed` `CommandExecution` / `FileChange` status | `FileChange.changes[*].unified_diff` |
+| OpenCode, pi, agy | not yet | not yet |
+
 ### Turn boundaries
 
 `prompt` opens a turn and `turn_end` closes it, **for every source**. A

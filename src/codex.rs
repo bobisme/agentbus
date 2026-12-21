@@ -10,7 +10,7 @@
 //! usual way, a subagent's prompts get filed under the parent and overwrite the
 //! parent's label with whatever the subagent was told to do.
 
-use crate::event::{one_line, Event, Kind};
+use crate::event::{one_line, Edit, Event, Kind};
 use serde_json::Value;
 
 /// The tool a record invokes, if it invokes one.
@@ -65,6 +65,7 @@ pub fn normalize_subagent(v: &Value, parent: &str, agent_id: &str, nickname: &st
     let mut description = None;
     let mut result = None;
     let mut tool = None;
+    let mut outcome = None;
     // A subagent's own turn_context names its model and effort, which may
     // differ from its parent's.
     let model = v
@@ -90,13 +91,23 @@ pub fn normalize_subagent(v: &Value, parent: &str, agent_id: &str, nickname: &st
             "task_complete" => {
                 result = s(payload, "last_agent_message").map(|t| one_line(&t, 160));
             }
+            "item_completed" => outcome = outcome_of(payload, Some(agent_id)),
             // Anything else still dates the subagent, which is the only way
             // its start time is known — its start hook carries no timestamp.
             _ => tool = tool_of(payload),
         }
     }
 
-    vec![Event {
+    let mut out = Vec::new();
+    if let Some(kind) = outcome {
+        out.push(Event {
+            ts: ts.clone(),
+            source: "codex",
+            session: parent.to_string(),
+            kind,
+        });
+    }
+    out.push(Event {
         ts,
         source: "codex",
         session: parent.to_string(),
@@ -110,7 +121,8 @@ pub fn normalize_subagent(v: &Value, parent: &str, agent_id: &str, nickname: &st
             effort,
             tool,
         },
-    }]
+    });
+    out
 }
 
 pub fn normalize(v: &Value, fallback_session: &str) -> Vec<Event> {
@@ -210,10 +222,20 @@ pub fn normalize(v: &Value, fallback_session: &str) -> Vec<Event> {
                 + at("last_token_usage", "cached_input_tokens");
             if output > 0 || context > 0 {
                 out.push(mk(Kind::Tokens {
+                    // Codex states its window; nothing is assumed from the
+                    // model name.
+                    limit: payload
+                        .pointer("/info/model_context_window")
+                        .and_then(|x| x.as_u64()),
                     output,
                     output_cumulative: true,
                     context,
                 }));
+            }
+        }
+        "item_completed" => {
+            if let Some(kind) = outcome_of(payload, None) {
+                out.push(mk(kind));
             }
         }
         _ => {
@@ -223,4 +245,54 @@ pub fn normalize(v: &Value, fallback_session: &str) -> Vec<Event> {
         }
     }
     out
+}
+
+/// What a finished item did, for the two item types whose records say:
+/// `CommandExecution` (a shell command and its status) and `FileChange` (an
+/// applied patch, with a unified diff per file). Other items — reasoning,
+/// messages, agent orchestration — have no outcome worth counting.
+fn outcome_of(payload: &Value, child: Option<&str>) -> Option<Kind> {
+    let item = payload.get("item")?;
+    let status = item.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    let ok = match status {
+        "completed" => true,
+        "failed" | "declined" => false,
+        // In progress or unknown: not an outcome yet.
+        _ => return None,
+    };
+    let (tool, edits) = match item.get("type").and_then(|x| x.as_str())? {
+        "CommandExecution" => ("exec", Vec::new()),
+        "FileChange" => {
+            let edits = if ok {
+                item.get("changes")
+                    .and_then(|c| c.as_object())
+                    .map(|c| {
+                        c.iter()
+                            .map(|(path, ch)| {
+                                match ch.get("unified_diff").and_then(|d| d.as_str()) {
+                                    Some(d) => Edit::from_diff_lines(path, d.lines()),
+                                    None => Edit {
+                                        path: path.clone(),
+                                        added: None,
+                                        removed: None,
+                                    },
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            ("apply_patch", edits)
+        }
+        _ => return None,
+    };
+    Some(Kind::Outcome {
+        child: child.map(str::to_string),
+        id: s(item, "id"),
+        tool: Some(tool.to_string()),
+        ok,
+        edits,
+    })
 }

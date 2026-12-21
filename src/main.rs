@@ -38,6 +38,8 @@ mod register;
 mod tail;
 mod ui;
 mod wait;
+#[cfg(test)]
+mod work_tests;
 
 use discover::Source;
 use event::{Event, Kind, Snapshot};
