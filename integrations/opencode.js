@@ -15,6 +15,9 @@ const agentbus = process.env.AGENTBUS_BIN || `${process.env.HOME}/.local/bin/age
 const DEBOUNCE_MS = 1500;
 const MAX_BYTES = 3300;
 const MAX_FILES = 24;
+// How often a running subagent's messages are fetched again. The TUI only
+// keeps the session on screen current by itself.
+const CHILD_RESYNC_MS = 10 * 1000;
 const MAX_CHILDREN = 12;
 // Finished children stay listed this long after they last changed.
 const CHILD_RECENT_MS = 30 * 60 * 1000;
@@ -55,7 +58,7 @@ function limitOf(data, location, model) {
 // What the current turn's tool calls did: everything after the last user
 // message. Unknown (null) when no user message is loaded, since then the turn's
 // start is not in view and a partial count would read as the whole turn.
-function turnOf(messages, dir) {
+function turnOf(messages, dir, maxFiles = MAX_FILES) {
   const sorted = [...messages].sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0));
   let start = -1;
   sorted.forEach((m, i) => {
@@ -118,15 +121,15 @@ function turnOf(messages, dir) {
     }
   }
   work.files = [...files.values()].sort((a, b) => b.at - a.at);
-  if (work.files.length > MAX_FILES) {
-    work.files = work.files.slice(0, MAX_FILES);
+  if (work.files.length > maxFiles) {
+    work.files = work.files.slice(0, maxFiles);
     work.files_truncated = true;
   }
   const userAt = secs(sorted[start].time?.created);
   return { context, tools, last_tool: last, turn_started: userAt, work };
 }
 
-function summarize(data, location, rootID, wanted) {
+function summarize(data, location, rootID, wanted, messages) {
   const session = data.session;
   const info = rootID ? session.get(rootID) : undefined;
   if (!info) {
@@ -148,6 +151,11 @@ function summarize(data, location, rootID, wanted) {
     const running = session.status(id) === "running";
     const changed = c.time?.updated ?? c.time?.created ?? 0;
     if (!running && now - changed > CHILD_RECENT_MS) continue;
+    messages.set(id, running);
+    // Its own session's calls only, so nothing is counted against both it and
+    // its parent. Unknown until its messages have been fetched.
+    const own = session.message?.list?.(id) ?? [];
+    const turn = own.length ? turnOf(own, c.location?.directory ?? dir) : undefined;
     children.push({
       id,
       agent_type: cut(c.agent ?? "subagent", 40),
@@ -156,6 +164,8 @@ function summarize(data, location, rootID, wanted) {
       model: c.model?.id ?? "",
       effort: effortOf(c.model),
       started: secs(c.time?.created),
+      ...(turn && { tools: turn.tools, last_tool: turn.last_tool }),
+      ...(turn?.work && { work: turn.work }),
       changed,
     });
   }
@@ -179,7 +189,21 @@ function summarize(data, location, rootID, wanted) {
   };
 }
 
-// Shed detail until the report fits, least useful first.
+// Each subagent's own work goes in a report of its own, so a large family does
+// not crowd its parent's summary out of the atomic limit.
+function split(report) {
+  const own = [];
+  for (const c of report.subagents ?? []) {
+    if (c.tools !== undefined) own.push({ id: c.id, tools: c.tools, last_tool: c.last_tool, work: c.work ?? null });
+    delete c.tools;
+    delete c.last_tool;
+    delete c.work;
+  }
+  return own;
+}
+
+// Shed detail until the report fits, least useful first: files, then
+// subagents. A subagent's own report only ever has files to shed.
 function fit(report) {
   let text = JSON.stringify(report);
   const w = report.work;
@@ -188,7 +212,7 @@ function fit(report) {
     w.files_truncated = true;
     text = JSON.stringify(report);
   }
-  while (text.length > MAX_BYTES && report.subagents.length > 0) {
+  while (text.length > MAX_BYTES && report.subagents?.length > 0) {
     report.subagents.pop();
     text = JSON.stringify(report);
   }
@@ -203,23 +227,49 @@ export default Plugin.define({
     const location = own ?? data.location?.default?.();
     data.location?.model?.sync?.(location)?.catch?.(() => {});
     const requested = new Set();
+    // Subagent id → when its messages were last fetched, and whether it was
+    // still running then; a finished one is fetched once more, then left.
+    const fetched = new Map();
     let timer;
     let lastSummary;
+    // Subagent id → the last report sent for it.
+    const lastChild = new Map();
     let rootID;
 
     const send = () => {
       timer = undefined;
       try {
         const wanted = new Set();
-        const text = fit(summarize(data, location, rootID, wanted));
+        const messages = new Map();
+        const report = summarize(data, location, rootID, wanted, messages);
+        const own = split(report);
+        const text = fit(report);
+        const now = Date.now();
+        for (const [id, running] of messages) {
+          const f = fetched.get(id);
+          const due = !f || (running ? now - f.at > CHILD_RESYNC_MS : f.running);
+          if (!due) continue;
+          fetched.set(id, { at: now, running });
+          data.session.message?.sync?.(id)?.then?.(schedule, () => {});
+        }
         for (const id of wanted) {
           if (requested.has(id)) continue;
           requested.add(id);
           data.session.sync?.(id)?.then?.(schedule, () => {});
         }
-        if (text === undefined || text === lastSummary) return;
-        lastSummary = text;
-        run(["hook", "opencode"], text);
+        // The summary first, so a subagent is listed by the time its own
+        // report lands (agentbus holds one that arrives early regardless).
+        if (text !== undefined && text !== lastSummary) {
+          lastSummary = text;
+          run(["hook", "opencode"], text);
+        }
+        for (const r of own) {
+          if (r.work === null) continue;
+          const t = fit(r);
+          if (t === undefined || t === lastChild.get(r.id)) continue;
+          lastChild.set(r.id, t);
+          run(["hook", "opencode-child"], t);
+        }
       } catch {
         // A reporting bug must never surface in the TUI.
       }
@@ -254,6 +304,8 @@ export default Plugin.define({
           }
           if (root !== rootID) {
             rootID = root;
+            fetched.clear();
+            lastChild.clear();
             if (root) session.message?.sync?.(root)?.then?.(schedule, () => {});
             schedule();
           }

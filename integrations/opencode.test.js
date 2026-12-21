@@ -53,7 +53,16 @@ function fixture() {
     { type: "user", time: { created: now - 3e4 } },
     { type: "assistant", time: { created: now - 4e4 }, content: [tool("write", "completed", [{ file: "/w/herd/old.rs" }])] },
   ];
+  const kidMessages = [
+    { type: "user", time: { created: now - 5e4 } },
+    { type: "assistant", time: { created: now - 4e4, completed: now - 3.9e4 },
+      content: [tool("edit", "completed", [{ file: "/w/herd/src/parser.rs", additions: 7, deletions: 2 }]),
+                tool("shell", "error"), tool("shell", "error")] },
+  ];
+  const lists = { root: messages, kid: kidMessages };
+  const synced = [];
   return {
+    synced,
     data: {
       listen: () => () => {},
       location: {
@@ -69,7 +78,7 @@ function fixture() {
         family: () => ["root", "kid", "old", "unloaded"],
         status: (id) => (id === "root" || id === "kid" ? "running" : "idle"),
         sync: async () => {},
-        message: { list: () => messages, sync: async () => {} },
+        message: { list: (id) => lists[id] ?? [], sync: async (id) => synced.push(id) },
         permission: { list: () => [] },
         form: { list: () => [] },
       },
@@ -111,6 +120,18 @@ test("reports state at once and a summary after the debounce", async () => {
   expect(summary.stdin).not.toContain("secret");
   // The running child, not the long-finished one or the one not yet loaded.
   expect(r.subagents.map((c) => [c.id, c.state, c.agent_type, c.effort])).toEqual([["kid", "working", "general", ""]]);
+  // Its own calls, from its own session, in a report of its own, and not
+  // also in the parent's.
+  expect(r.subagents[0].work).toBeUndefined();
+  const kidCall = sent.find((c) => c.args[1] === "opencode-child");
+  expect(sent.indexOf(kidCall)).toBeGreaterThan(sent.indexOf(summary));
+  const kid = JSON.parse(kidCall.stdin);
+  expect(kid.id).toBe("kid");
+  expect([kid.tools, kid.last_tool, kid.work.ok, kid.work.failed, kid.work.failure_streak]).toEqual([3, "shell", 1, 2, 2]);
+  expect(kid.work.files.map((x) => [x.path, x.added, x.removed])).toEqual([["/w/herd/src/parser.rs", 7, 2]]);
+  expect(r.work.files.some((x) => x.path.endsWith("parser.rs"))).toBe(false);
+  // The running child's messages were asked for.
+  expect(f.synced).toContain("kid");
   expect(summary.stdin.length).toBeLessThan(3300);
   stop();
 });
@@ -141,7 +162,7 @@ test("the home screen clears the pane's details", async () => {
 test("a huge turn is trimmed to fit, and says so", async () => {
   const f = fixture();
   const many = Array.from({ length: 200 }, (_, i) => ({ file: `src/deep/path/number/${i}/file.rs`, additions: 1, deletions: 1 }));
-  const list = f.data.session.message.list();
+  const list = f.data.session.message.list("root");
   list[0].content.push({ type: "tool", name: "apply_patch", state: { status: "completed", metadata: { files: many } } });
   const stop = start(f);
   effects.forEach((e) => e());
@@ -154,10 +175,43 @@ test("a huge turn is trimmed to fit, and says so", async () => {
   stop();
 });
 
+test("a subagent whose messages are not loaded reports no work", async () => {
+  const f = fixture();
+  const list = f.data.session.message.list("root");
+  f.data.session.message.list = (id) => (id === "root" ? list : []);
+  const stop = start(f);
+  effects.forEach((e) => e());
+  await flush();
+  expect(sent.some((x) => x.args[1] === "opencode-child")).toBe(false);
+  stop();
+});
+
+test("each report fits on its own, however large the family", async () => {
+  const f = fixture();
+  const many = Array.from({ length: 60 }, (_, i) => ({ file: "src/kid/deep/path/" + i + ".rs", additions: 1, deletions: 1 }));
+  f.data.session.message.list("kid")[1].content.push({ type: "tool", name: "apply_patch", state: { status: "completed", metadata: { files: many } } });
+  const big = Array.from({ length: 30 }, (_, i) => ({ file: "src/parent/somewhat/long/path/" + i + ".rs", additions: 1, deletions: 1 }));
+  f.data.session.message.list("root")[0].content.push({ type: "tool", name: "apply_patch", state: { status: "completed", metadata: { files: big } } });
+  const stop = start(f);
+  effects.forEach((e) => e());
+  await flush();
+  const c = sent.find((x) => x.args[1] === "opencode");
+  const r = JSON.parse(c.stdin);
+  expect(c.stdin.length).toBeLessThanOrEqual(3300);
+  expect(r.work.files.length).toBeGreaterThan(0);
+  const k = sent.find((x) => x.args[1] === "opencode-child");
+  expect(k.stdin.length).toBeLessThanOrEqual(3300);
+  const kid = JSON.parse(k.stdin);
+  // 60 files cut to the 24 listed, then halved only if still too large.
+  expect(kid.work.files.length).toBeGreaterThan(5);
+  expect(kid.work.files_truncated).toBe(true);
+  stop();
+});
+
 test("no user message in view means the turn is unknown", async () => {
   const f = fixture();
-  const list = f.data.session.message.list().filter((m) => m.type !== "user");
-  f.data.session.message.list = () => list;
+  const list = f.data.session.message.list("root").filter((m) => m.type !== "user");
+  f.data.session.message.list = (id) => (id === "root" ? list : []);
   const stop = start(f);
   effects.forEach((e) => e());
   await flush();

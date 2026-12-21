@@ -50,7 +50,8 @@ pub fn run(args: &[String], register: &Path, inbox: &Path, spool: &Path) {
         "register" => register_session(&payload, register, inbox, spool),
         "turn-end" => turn_end(&payload, inbox, spool),
         "subagent" => subagent(&payload, args.get(1).map(|s| s.as_str()), inbox, spool),
-        "opencode" => summary(&payload, inbox, spool),
+        "opencode" => summary(&payload, "opencode", inbox, spool),
+        "opencode-child" => summary(&payload, "opencode_child", inbox, spool),
         "state" => state(
             &payload,
             args.get(1).map(|s| s.as_str()),
@@ -499,7 +500,7 @@ fn state(p: &Value, st: Option<&str>, detail: Option<&String>, inbox: &Path, spo
 /// stays put: a TUI can switch sessions at will, and the summary replaces
 /// whatever the pane showed before. The plugin keeps it under the atomic
 /// limit; an oversized line is dropped whole rather than torn.
-fn summary(p: &Value, inbox: &Path, spool: &Path) {
+fn summary(p: &Value, kind: &str, inbox: &Path, spool: &Path) {
     if !p.is_object() {
         return;
     }
@@ -512,7 +513,7 @@ fn summary(p: &Value, inbox: &Path, spool: &Path) {
         return;
     }
     let line = json!({
-        "kind": "opencode",
+        "kind": kind,
         "session": format!("pane:{mux}/{mux_session}/{pane}"),
         "mux": mux,
         "mux_session": mux_session,

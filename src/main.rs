@@ -863,6 +863,10 @@ fn inbox_events(v: &serde_json::Value, panes: &mut BTreeMap<String, register::Pa
             Some(r) => mk(opencode::kind(r)),
             None => Vec::new(),
         },
+        "opencode_child" => match v.get("report").and_then(opencode::child_kind) {
+            Some(k) => mk(k),
+            None => Vec::new(),
+        },
         "state" => {
             let st = g("state");
             let detail = g("detail");

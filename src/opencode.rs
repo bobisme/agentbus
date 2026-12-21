@@ -136,6 +136,9 @@ pub fn summary(r: &Value) -> Summary {
                         started: n(c, "started"),
                         tools: n(c, "tools"),
                         last_tool: one_line(&s(c, "last_tool"), 40),
+                        // Its own session's calls, which the parent's summary
+                        // does not also count.
+                        work: c.get("work").and_then(work),
                         ..Default::default()
                     },
                 ))
@@ -146,6 +149,20 @@ pub fn summary(r: &Value) -> Summary {
 
 pub fn kind(r: &Value) -> Kind {
     Kind::Summary(Box::new(summary(r)))
+}
+
+/// A subagent's own work, from `hook opencode-child`.
+pub fn child_kind(r: &Value) -> Option<Kind> {
+    let id = s(r, "id");
+    if id.is_empty() {
+        return None;
+    }
+    Some(Kind::SubWork {
+        id,
+        tools: n(r, "tools"),
+        last_tool: one_line(&s(r, "last_tool"), 40),
+        work: Box::new(r.get("work").and_then(work)?),
+    })
 }
 
 #[cfg(test)]
@@ -174,7 +191,10 @@ mod tests {
                      "files_truncated": false, "progress_at": 1020},
             "subagents": [
                 {"id": "ses_kid1", "agent_type": "general", "description": "Port the parser",
-                 "state": "working", "model": "gpt-6.2-sol", "started": 1005},
+                 "state": "working", "model": "gpt-6.2-sol", "started": 1005,
+                 "tools": 3, "last_tool": "shell",
+                 "work": {"ok": 1, "failed": 2, "failure_streak": 2,
+                          "files": [{"path": "/w/herd/src/parser.rs", "added": 7, "removed": 2, "at": 1030}]}},
                 {"id": "ses_kid2", "agent_type": "explore", "description": "Find callers", "state": "done"}
             ]
         })
@@ -205,6 +225,16 @@ mod tests {
         assert_eq!(s.subagents.len(), 2);
         assert_eq!(s.subagents["ses_kid1"].state, "working");
         assert!(s.subagents["ses_kid2"].done_since.is_some());
+        let kid = &s.subagents["ses_kid1"];
+        assert_eq!((kid.tools, kid.last_tool.as_str()), (3, "shell"));
+        let kw = kid.work.as_ref().expect("its own work");
+        assert_eq!((kw.ok, kw.failed, kw.streak), (1, 2, 2));
+        assert_eq!(kw.files["/w/herd/src/parser.rs"].added, Some(7));
+        assert!(
+            !w.files.contains_key("/w/herd/src/parser.rs"),
+            "not also the parent's"
+        );
+        assert!(s.subagents["ses_kid2"].work.is_none(), "unknown, not zero");
         let j = snap.to_json();
         assert_eq!(j["sessions"][0]["tokens"]["context_limit"], json!(432000));
         assert_eq!(j["sessions"][0]["subagents"].as_array().unwrap().len(), 2);
@@ -240,6 +270,59 @@ mod tests {
             snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"].done_since,
             first
         );
+    }
+
+    fn child(snap: &mut Snapshot, r: Value) {
+        snap.apply(&Event {
+            ts: String::new(),
+            source: "hook",
+            session: "pane:zellij/main/7".into(),
+            kind: child_kind(&r).unwrap(),
+        });
+    }
+
+    #[test]
+    fn a_subagents_own_report_survives_the_next_summary() {
+        let mut snap = Snapshot::default();
+        apply(&mut snap, report());
+        child(
+            &mut snap,
+            json!({"id": "ses_kid2", "tools": 5, "last_tool": "patch",
+                   "work": {"ok": 5, "files": [{"path": "/w/herd/b.rs", "added": 1, "removed": 0}]}}),
+        );
+        apply(&mut snap, report());
+        let kid = &snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"];
+        assert_eq!(
+            kid.work.as_ref().unwrap().files["/w/herd/b.rs"].added,
+            Some(1)
+        );
+        assert_eq!(kid.tools, 5);
+    }
+
+    #[test]
+    fn a_subagents_report_before_it_is_listed_waits_for_the_listing() {
+        let mut snap = Snapshot::default();
+        child(&mut snap, json!({"id": "ses_kid2", "work": {"ok": 2}}));
+        assert!(
+            snap.sessions["pane:zellij/main/7"].subagents.is_empty(),
+            "no nameless row"
+        );
+        apply(&mut snap, report());
+        let kid = &snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"];
+        assert_eq!(kid.work.as_ref().unwrap().ok, 2);
+        assert!(snap.sessions["pane:zellij/main/7"].pending_work.is_empty());
+    }
+
+    #[test]
+    fn a_subagent_dropped_from_the_summary_takes_its_work_with_it() {
+        let mut snap = Snapshot::default();
+        apply(&mut snap, report());
+        child(&mut snap, json!({"id": "ses_kid2", "work": {"ok": 2}}));
+        apply(&mut snap, json!({"title": "x", "subagents": []}));
+        apply(&mut snap, report());
+        assert!(snap.sessions["pane:zellij/main/7"].subagents["ses_kid2"]
+            .work
+            .is_none());
     }
 
     #[test]

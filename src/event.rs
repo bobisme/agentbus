@@ -84,6 +84,14 @@ pub enum Kind {
     /// replacing what was held (OpenCode, whose plugin reports a summary
     /// rather than a stream). Boxed: it is far larger than any other kind.
     Summary(Box<crate::opencode::Summary>),
+    /// One subagent's own work, reported apart from its parent's summary so
+    /// that a large family still fits the atomic limit.
+    SubWork {
+        id: String,
+        tools: u64,
+        last_tool: String,
+        work: Box<Work>,
+    },
     /// A tool call finished, as the agent's own record of the result says.
     ///
     /// `child` names the subagent whose call it was, so its work is counted
@@ -236,6 +244,13 @@ impl Event {
                 if let Some(l) = limit {
                     o.insert("context_limit".into(), json!(l));
                 }
+            }
+            Kind::SubWork { id, work, .. } => {
+                o.insert("kind".into(), json!("subagent_work"));
+                o.insert("id".into(), json!(id));
+                o.insert("ok".into(), json!(work.ok));
+                o.insert("failed".into(), json!(work.failed));
+                o.insert("files".into(), json!(work.files.len()));
             }
             Kind::Summary(r) => {
                 // Counts only: the log is for following what happened, and the
@@ -490,6 +505,9 @@ pub struct SessionState {
     /// The current turn's tool outcomes and edits, when the agent's records
     /// carry them.
     pub work: Option<Work>,
+    /// Subagent work reported before the summary that lists the subagent.
+    /// Applied, and emptied, by the next summary.
+    pub pending_work: BTreeMap<String, Work>,
     pub last_ts: String,
     /// Where this session lives, from the register. Absent until a hook has
     /// reported it, or once the reporting process is gone.
@@ -633,8 +651,23 @@ impl Snapshot {
                 s.turn_started = r.turn_started;
                 s.work = r.work.clone();
                 let mut subs = BTreeMap::new();
+                let mut pending = std::mem::take(&mut s.pending_work);
                 for (id, sub) in &r.subagents {
                     let mut sub = sub.clone();
+                    // A subagent's work arrives in its own report; a summary
+                    // that does not carry it keeps the last one received.
+                    if sub.work.is_none() {
+                        let old = s.subagents.get(id);
+                        sub.work = pending
+                            .remove(id)
+                            .or_else(|| old.and_then(|o| o.work.clone()));
+                        if sub.tools == 0 {
+                            if let Some(o) = old {
+                                sub.tools = o.tools;
+                                sub.last_tool = o.last_tool.clone();
+                            }
+                        }
+                    }
                     if sub.state == "done" {
                         // Keep the first time it was seen finished, so a
                         // report repeated every second still lets it expire.
@@ -648,6 +681,25 @@ impl Snapshot {
                 }
                 s.subagents = subs;
             }
+            Kind::SubWork {
+                id,
+                tools,
+                last_tool,
+                work,
+            } => match s.subagents.get_mut(id) {
+                Some(sub) => {
+                    sub.work = Some((**work).clone());
+                    sub.tools = *tools;
+                    sub.last_tool = last_tool.clone();
+                }
+                // Not listed yet: hold it for the summary that lists it,
+                // rather than show a subagent with no name.
+                None => {
+                    if s.pending_work.len() < 64 {
+                        s.pending_work.insert(id.clone(), (**work).clone());
+                    }
+                }
+            },
             Kind::Outcome {
                 child,
                 id,

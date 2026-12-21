@@ -201,7 +201,14 @@ subagents: running ones, plus those finished in the last 30 minutes, at most
 children second, and replaces the pane's previous summary outright, because a
 TUI can switch sessions at any time. The turn is everything after the last
 user message in view; when none is loaded, `work` is omitted as unknown.
-Child sessions report identity and state only, not their own tool outcomes.
+
+Each subagent's own tool outcomes and edits — read from its own session, so
+never also counted in its parent's — go in a separate `hook opencode-child`
+report, sent only when they change. That keeps a large family from crowding
+the summary out of the 4 KB limit. A summary that lists a subagent keeps its
+last reported work; work that arrives before the subagent is listed is held
+until it is. A running subagent's messages are fetched again at most every
+10 seconds, and a finished one's once more after it finishes.
 
 ### Turn boundaries
 
